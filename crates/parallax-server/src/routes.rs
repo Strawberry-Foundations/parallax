@@ -1,0 +1,2899 @@
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use axum::body::Bytes;
+use axum::extract::ws::{Message as WsMessage, WebSocket};
+use axum::extract::{ConnectInfo, Path, Query, State, WebSocketUpgrade};
+use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use futures_util::{AsyncReadExt, SinkExt, StreamExt};
+use parallax_core::{
+    read_control_message, read_json_frame, read_pty_output_frame, write_control_message,
+    write_json_frame, write_pty_frame, ControlMessage, EnrollRequest, FileRequest, FileResponse,
+    PtyFrame, PtyOutputFrame, PtyResize, ScriptRunRecord, StreamOpenAck, StreamOpenHeader,
+    TunnelRequest, WsByteStream, YamuxSession, MAX_CONTROL_FRAME_BYTES, MAX_FILE_FRAME_BYTES,
+};
+use rust_embed::Embed;
+use serde::Deserialize;
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::timeout;
+use tokio_util::compat::FuturesAsyncReadCompatExt;
+use tracing::{debug, error, info, warn};
+use uuid::Uuid;
+
+use crate::alerts;
+
+use crate::auth::{
+    build_clear_session_cookie, build_session_cookie, extract_bearer, extract_cookie,
+    generate_totp_setup, hash_password, resolve_auth_user, verify_password, verify_totp_code,
+    AuthUser, Role, SESSION_COOKIE_NAME,
+};
+use crate::db::{self, EnrollError};
+use crate::recorder::{read_decompressed_cast, AsciicastRecorder};
+use crate::state::{AppState, ConnectedAgent, ScriptRunOutcome};
+
+#[derive(Embed)]
+#[folder = "../../parallax-web/dist"]
+struct WebAssets;
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        // Public health, enrollment & agent WebSocket
+        .route("/health", get(health))
+        .route("/api/v1/enroll", post(enroll))
+        .route("/ws/agent", get(ws_agent_handler))
+        .route("/install.sh", get(install_script))
+        // Auth endpoints
+        .route("/api/v1/auth/status", get(auth_status))
+        .route("/api/v1/auth/setup", post(auth_setup))
+        .route("/api/v1/auth/login", post(auth_login))
+        .route("/api/v1/auth/logout", post(auth_logout))
+        .route("/api/v1/auth/me", get(auth_me))
+        .route("/api/v1/auth/2fa/setup", post(totp_setup))
+        .route("/api/v1/auth/2fa/verify", post(totp_verify))
+        .route("/api/v1/auth/2fa/disable", post(totp_disable))
+        // Protected admin/operator/viewer API
+        .route("/api/v1/nodes", get(get_nodes))
+        .route(
+            "/api/v1/nodes/{node_id}",
+            patch(patch_node).delete(delete_node),
+        )
+        .route("/api/v1/nodes/{node_id}/revoke", post(revoke_node))
+        .route("/api/v1/nodes/{node_id}/wol", post(wake_on_lan))
+        .route("/api/v1/nodes/{node_id}/maintenance", post(set_maintenance))
+        .route("/api/v1/nodes/{node_id}/logs", get(get_node_logs))
+        .route("/api/v1/nodes/{node_id}/history", get(get_node_history))
+        .route("/api/v1/agent/update", post(trigger_agent_update))
+        .route("/api/v1/alerts", get(get_alerts).post(post_alert))
+        .route("/api/v1/alerts/{rule_id}", delete(remove_alert))
+        .route("/api/v1/alerts/{rule_id}/test", post(test_alert))
+        .route("/api/v1/ssh-keys", get(get_ssh_keys).post(post_ssh_key))
+        .route("/api/v1/ssh-keys/{key_id}", delete(remove_ssh_key))
+        .route("/api/v1/ssh-keys/{key_id}/deploy", post(deploy_ssh_key))
+        .route("/api/v1/recordings", get(get_recordings))
+        .route(
+            "/api/v1/recordings/{session_id}",
+            delete(delete_recording),
+        )
+        .route(
+            "/api/v1/recordings/{session_id}/pin",
+            patch(pin_recording),
+        )
+        .route("/api/v1/recordings/{session_id}/cast", get(get_recording_cast))
+        .route("/api/v1/scripts", get(get_scripts).post(post_script))
+        .route("/api/v1/scripts/runs", get(get_script_runs))
+        .route("/api/v1/scripts/run", post(run_bulk_script))
+        .route("/api/v1/nodes/{node_id}/files", get(list_node_files))
+        .route(
+            "/api/v1/nodes/{node_id}/files/download",
+            get(download_node_file),
+        )
+        .route(
+            "/api/v1/nodes/{node_id}/files/upload",
+            post(upload_node_file),
+        )
+        .route(
+            "/api/v1/enrollment-tokens",
+            get(get_enrollment_tokens).post(post_enrollment_token),
+        )
+        .route(
+            "/api/v1/enrollment-tokens/{token}",
+            delete(remove_enrollment_token),
+        )
+        .route("/api/v1/roles", get(get_roles))
+        .route("/api/v1/users", get(get_users).post(post_user))
+        .route(
+            "/api/v1/users/{user_id}",
+            patch(patch_user).delete(remove_user),
+        )
+        .route(
+            "/api/v1/users/{user_id}/revoke-sessions",
+            post(revoke_sessions),
+        )
+        .route("/api/v1/api-keys", get(get_api_keys).post(post_api_key))
+        .route("/api/v1/api-keys/{key_id}", delete(remove_api_key))
+        .route("/api/v1/audit", get(get_audit_logs))
+        // Protected client WebSockets
+        .route("/ws/client/terminal/{node_id}", get(ws_terminal_handler))
+        .route("/ws/client/tunnel/{node_id}", get(ws_tunnel_handler))
+        .route("/ws/client/vnc/{node_id}", get(ws_vnc_handler))
+        // Embedded React + Vite SPA
+        .fallback(serve_spa)
+        .with_state(state)
+}
+
+async fn serve_spa(uri: Uri) -> Response {
+    let path = uri.path().trim_start_matches('/');
+    let requested = if path.is_empty() { "index.html" } else { path };
+
+    if let Some(file) = WebAssets::get(requested) {
+        let mime = mime_guess::from_path(requested).first_or_octet_stream();
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, mime.as_ref().to_string())],
+            file.data.into_owned(),
+        )
+            .into_response();
+    }
+
+    // SPA fallback for client-side routes (skip /api and /ws)
+    if !requested.starts_with("api/") && !requested.starts_with("ws/") {
+        if let Some(index) = WebAssets::get("index.html") {
+            return (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "text/html; charset=utf-8".to_string())],
+                index.data.into_owned(),
+            )
+                .into_response();
+        }
+    }
+
+    (StatusCode::NOT_FOUND, "Not Found").into_response()
+}
+
+async fn health() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "parallax-server",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Authentication & Session Endpoints
+// ---------------------------------------------------------------------------
+
+async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let user_count = db::count_users(&state.db).await.unwrap_or(0);
+    let user = resolve_auth_user(&state, &headers).await;
+    Json(serde_json::json!({
+        "initialized": user_count > 0,
+        "authenticated": user.is_some(),
+        "user": user,
+        "public_url": state.public_url,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AuthCredentials {
+    username: String,
+    password: String,
+    totp_code: Option<String>,
+}
+
+async fn auth_setup(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<AuthCredentials>,
+) -> Response {
+    let count = match db::count_users(&state.db).await {
+        Ok(c) => c,
+        Err(err) => {
+            error!("count_users failed: {err}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    if count > 0 {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "server is already initialized" })),
+        )
+            .into_response();
+    }
+
+    let username = req.username.trim();
+    if username.len() < 2 || req.password.len() < 8 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "username must be >= 2 chars and password >= 8 chars"
+            })),
+        )
+            .into_response();
+    }
+
+    let password_hash = match hash_password(&req.password) {
+        Ok(h) => h,
+        Err(err) => {
+            error!("argon2 hash failed: {err}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    let user = match db::create_user(&state.db, username, "Administrator", &password_hash, Role::Admin, &[]).await {
+        Ok(u) => u,
+        Err(err) => {
+            error!("create_user failed: {err}");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "failed to create admin user" })),
+            )
+                .into_response();
+        }
+    };
+
+    let ip = peer_addr.ip().to_string();
+    let Ok(session_token) = db::create_session(&state.db, user.id, Some(&ip), 7).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "auth.setup",
+        "admin",
+        Some(&ip),
+        "initial admin account created",
+    )
+    .await;
+
+    let cookie = build_session_cookie(&session_token, state.is_https(), 7 * 86400);
+    (
+        StatusCode::CREATED,
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({ "user": user })),
+    )
+        .into_response()
+}
+
+async fn check_rate_limit(
+    state: &AppState,
+    bucket: &'static str,
+    peer_addr: SocketAddr,
+    max_requests: usize,
+) -> Result<(), Response> {
+    match state
+        .rate_limiter
+        .check(bucket, peer_addr.ip(), max_requests, Duration::from_secs(60))
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(retry_after) => Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_after.to_string())],
+            Json(serde_json::json!({
+                "error": format!("rate limit exceeded; retry after {retry_after}s")
+            })),
+        )
+            .into_response()),
+    }
+}
+
+async fn auth_login(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<AuthCredentials>,
+) -> Response {
+    if let Err(resp) = check_rate_limit(&state, "login", peer_addr, 10).await {
+        return resp;
+    }
+    let ip = peer_addr.ip().to_string();
+    let login_user = match db::get_user_for_login(&state.db, req.username.trim()).await {
+        Ok(Some(u)) => u,
+        Ok(None) => {
+            db::write_audit_log(
+                &state.db,
+                None,
+                req.username.trim(),
+                "auth.login_failed",
+                "session",
+                Some(&ip),
+                "unknown username",
+            )
+            .await;
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "invalid username or password" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            error!("login query failed: {err}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+
+    if login_user.disabled {
+        db::write_audit_log(
+            &state.db,
+            Some(login_user.id),
+            &login_user.username,
+            "auth.login_blocked",
+            "session",
+            Some(&ip),
+            "account disabled",
+        )
+        .await;
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "account is disabled" })),
+        )
+            .into_response();
+    }
+
+    if !verify_password(&req.password, &login_user.password_hash) {
+        db::write_audit_log(
+            &state.db,
+            Some(login_user.id),
+            &login_user.username,
+            "auth.login_failed",
+            "session",
+            Some(&ip),
+            "invalid password",
+        )
+        .await;
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid username or password" })),
+        )
+            .into_response();
+    }
+
+    if login_user.totp_enabled {
+        let Some(code) = req.totp_code.as_deref().filter(|c| !c.trim().is_empty()) else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "2FA code required",
+                    "totp_required": true
+                })),
+            )
+                .into_response();
+        };
+        let valid = login_user
+            .totp_secret
+            .as_deref()
+            .map(|sec| verify_totp_code(&login_user.username, sec, code))
+            .unwrap_or(false);
+        if !valid {
+            db::write_audit_log(
+                &state.db,
+                Some(login_user.id),
+                &login_user.username,
+                "auth.login_2fa_failed",
+                "session",
+                Some(&ip),
+                "invalid TOTP code",
+            )
+            .await;
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "error": "invalid 2FA code",
+                    "totp_required": true
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let Ok(session_token) = db::create_session(&state.db, login_user.id, Some(&ip), 7).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let _ = db::touch_user_last_login(&state.db, login_user.id).await;
+
+    db::write_audit_log(
+        &state.db,
+        Some(login_user.id),
+        &login_user.username,
+        "auth.login",
+        "session",
+        Some(&ip),
+        "session login succeeded",
+    )
+    .await;
+
+    let cookie = build_session_cookie(&session_token, state.is_https(), 7 * 86400);
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({
+            "user": {
+                "id": login_user.id,
+                "username": login_user.username,
+                "display_name": login_user.display_name,
+                "role": login_user.role,
+                "allowed_tags": login_user.allowed_tags,
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn auth_logout(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    let ip = peer_addr.ip().to_string();
+    if let Some(user) = resolve_auth_user(&state, &headers).await {
+        db::write_audit_log(
+            &state.db,
+            Some(user.id),
+            &user.username,
+            "auth.logout",
+            "session",
+            Some(&ip),
+            "user logged out",
+        )
+        .await;
+    }
+    if let Some(token) = extract_cookie(&headers, SESSION_COOKIE_NAME) {
+        let _ = db::delete_session(&state.db, token).await;
+    }
+    let cookie = build_clear_session_cookie(state.is_https());
+    (
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie)],
+        Json(serde_json::json!({ "status": "logged_out" })),
+    )
+        .into_response()
+}
+
+async fn auth_me(user: AuthUser) -> impl IntoResponse {
+    Json(user)
+}
+
+// ---------------------------------------------------------------------------
+// Nodes, Telemetry History & Enrollment
+// ---------------------------------------------------------------------------
+
+async fn get_nodes(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::list_nodes(&state.db).await {
+        Ok(nodes) => {
+            let agents = state.agents.read().await;
+            let visible: Vec<_> = nodes
+                .into_iter()
+                .filter(|n| user.can_access_node(&n.tags))
+                .map(|mut node| {
+                    if let Some(connected) = agents.get(&node.id) {
+                        node.status = "online".to_string();
+                        node.telemetry = connected.latest_telemetry.clone();
+                    }
+                    node
+                })
+                .collect();
+            Json(visible).into_response()
+        }
+        Err(err) => {
+            error!("failed to list nodes: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "database error" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn get_node_history(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(node_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    let agents = state.agents.read().await;
+    let history: Vec<_> = agents
+        .get(&node_id)
+        .map(|a| a.telemetry_history.iter().cloned().collect())
+        .unwrap_or_default();
+    Json(history).into_response()
+}
+
+#[derive(Deserialize)]
+struct PatchNodeRequest {
+    tags: Vec<String>,
+}
+
+async fn patch_node(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+    Json(req): Json<PatchNodeRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::update_node_tags(&state.db, node_id, &req.tags).await {
+        Ok(true) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "node.update_tags",
+                &node_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                &format!("tags={:?}", req.tags),
+            )
+            .await;
+            Json(serde_json::json!({ "status": "updated", "tags": req.tags })).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            error!("update_node_tags failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn delete_node(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::delete_node(&state.db, node_id).await {
+        Ok(true) => {
+            state.agents.write().await.remove(&node_id);
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "node.delete",
+                &node_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                "node removed",
+            )
+            .await;
+            Json(serde_json::json!({ "status": "deleted" })).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            error!("delete_node failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn enroll(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<EnrollRequest>,
+) -> Response {
+    if let Err(resp) = check_rate_limit(&state, "enroll", peer_addr, 15).await {
+        return resp;
+    }
+    let ip = Some(peer_addr.ip().to_string());
+    match db::enroll_node(&state.db, &req, ip.clone()).await {
+        Ok(resp) => {
+            info!(
+                node_id = %resp.node_id,
+                hostname = %req.hostname,
+                os = %req.os_info,
+                arch = %req.arch,
+                "enrolled new agent node"
+            );
+            db::write_audit_log(
+                &state.db,
+                None,
+                "agent-enroll",
+                "node.enrolled",
+                &resp.node_id.to_string(),
+                ip.as_deref(),
+                &format!("hostname={} arch={}", req.hostname, req.arch),
+            )
+            .await;
+            (StatusCode::CREATED, Json(resp)).into_response()
+        }
+        Err(EnrollError::InvalidToken) => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "invalid enrollment token" })),
+        )
+            .into_response(),
+        Err(EnrollError::TokenExpired) => (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "enrollment token expired" })),
+        )
+            .into_response(),
+        Err(EnrollError::TokenExhausted) => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "enrollment token max uses reached" })),
+        )
+            .into_response(),
+        Err(EnrollError::Database(err)) => {
+            error!("enrollment database error: {err}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "internal database error" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agent WebSocket + Yamux Control Stream
+// ---------------------------------------------------------------------------
+
+async fn ws_agent_handler(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    let Some(token) = extract_bearer(&headers) else {
+        warn!(peer = %peer_addr, "rejected agent WebSocket without Bearer token");
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "missing Authorization: Bearer <token>" })),
+        )
+            .into_response();
+    };
+
+    let node = match db::authenticate_node(&state.db, token).await {
+        Ok(Some(node)) => node,
+        Ok(None) => {
+            warn!(peer = %peer_addr, "rejected agent WebSocket with invalid node token");
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "invalid node token" })),
+            )
+                .into_response();
+        }
+        Err(err) => {
+            error!("failed to authenticate node: {err}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": "authentication error" })),
+            )
+                .into_response();
+        }
+    };
+
+    let ip_str = peer_addr.ip().to_string();
+    info!(node_id = %node.id, hostname = %node.hostname, peer = %peer_addr, "upgrading agent WebSocket");
+
+    ws.on_upgrade(move |socket| {
+        handle_agent_socket(state, socket, node.id, node.hostname, ip_str)
+    })
+}
+
+async fn handle_agent_socket(
+    state: AppState,
+    socket: WebSocket,
+    node_id: Uuid,
+    initial_hostname: String,
+    peer_ip: String,
+) {
+    if let Err(err) = db::set_node_status(&state.db, node_id, "online", Some(&peer_ip)).await {
+        error!(node_id = %node_id, "failed to mark node online: {err}");
+    }
+
+    let ws_stream = WsByteStream::new(socket);
+    let mut yamux_cfg = yamux::Config::default();
+    yamux_cfg.set_max_num_streams(64);
+    yamux_cfg.set_max_connection_receive_window(Some(64 * 256 * 1024));
+    let mut session = YamuxSession::spawn(ws_stream, yamux_cfg, yamux::Mode::Server);
+    let yamux_handle = session.handle();
+    let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(64);
+    let (disconnect_tx, mut disconnect_rx) = watch::channel(false);
+
+    {
+        let mut agents = state.agents.write().await;
+        agents.insert(
+            node_id,
+            ConnectedAgent {
+                node_id,
+                hostname: initial_hostname.clone(),
+                yamux: yamux_handle,
+                control_tx,
+                disconnect_tx,
+                latest_telemetry: None,
+                telemetry_history: VecDeque::new(),
+            },
+        );
+    }
+
+    info!(node_id = %node_id, hostname = %initial_hostname, "agent yamux session established");
+
+    if let Some(control_stream) = session.next_inbound().await {
+        info!(node_id = %node_id, "accepted agent control stream");
+        let (mut ctrl_read, mut ctrl_write) = AsyncReadExt::split(control_stream);
+        let mut hostname = initial_hostname.clone();
+
+        loop {
+            tokio::select! {
+                _ = disconnect_rx.changed() => {
+                    if *disconnect_rx.borrow() {
+                        info!(node_id = %node_id, "force-disconnecting revoked agent");
+                        break;
+                    }
+                }
+                Some(outbound) = control_rx.recv() => {
+                    if let Err(err) = write_control_message(&mut ctrl_write, &outbound).await {
+                        warn!(node_id = %node_id, "failed to write outbound control message: {err}");
+                        break;
+                    }
+                }
+                incoming = read_control_message(&mut ctrl_read) => {
+                    match incoming {
+                        Ok(Some(msg)) => match msg {
+                            ControlMessage::AgentHello {
+                                hostname: h,
+                                os_info,
+                                arch,
+                                agent_version,
+                            } => {
+                                hostname = h.clone();
+                                info!(
+                                    node_id = %node_id,
+                                    hostname = %hostname,
+                                    os = %os_info,
+                                    arch = %arch,
+                                    agent_version = %agent_version,
+                                    "received AgentHello"
+                                );
+                                if let Err(err) = db::update_node_metadata(
+                                    &state.db, node_id, &hostname, &os_info, &arch,
+                                )
+                                .await
+                                {
+                                    warn!(node_id = %node_id, "failed to update node metadata: {err}");
+                                }
+                                if let Some(agent) = state.agents.write().await.get_mut(&node_id) {
+                                    agent.hostname = hostname.clone();
+                                }
+                                let welcome = ControlMessage::ServerWelcome {
+                                    node_id,
+                                    server_version: env!("CARGO_PKG_VERSION").to_string(),
+                                };
+                                if let Err(err) =
+                                    write_control_message(&mut ctrl_write, &welcome).await
+                                {
+                                    warn!(node_id = %node_id, "failed to send ServerWelcome: {err}");
+                                    break;
+                                }
+                            }
+                            ControlMessage::Telemetry(t) => {
+                                let mem_used_mb = t.memory_used_bytes as f64 / (1024.0 * 1024.0);
+                                let mem_total_mb = t.memory_total_bytes as f64 / (1024.0 * 1024.0);
+                                let disk_used_gb =
+                                    t.disk_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+                                let disk_total_gb =
+                                    t.disk_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
+
+                                debug!(
+                                    node_id = %node_id,
+                                    hostname = %hostname,
+                                    cpu = format_args!("{:.1}%", t.cpu_usage_percent),
+                                    ram = format_args!("{:.0}/{:.0} MiB", mem_used_mb, mem_total_mb),
+                                    disk = format_args!("{:.1}/{:.1} GiB", disk_used_gb, disk_total_gb),
+                                    "telemetry received"
+                                );
+
+                                if let Some(agent) = state.agents.write().await.get_mut(&node_id) {
+                                    agent.push_telemetry(t);
+                                }
+                                let _ = db::touch_node_last_seen(&state.db, node_id).await;
+                            }
+                            ControlMessage::Heartbeat { timestamp } => {
+                                let _ = db::touch_node_last_seen(&state.db, node_id).await;
+                                let ack = ControlMessage::HeartbeatAck { timestamp };
+                                if write_control_message(&mut ctrl_write, &ack).await.is_err() {
+                                    break;
+                                }
+                            }
+                            ControlMessage::ScriptResult {
+                                run_id,
+                                stdout,
+                                stderr,
+                                exit_code,
+                            } => {
+                                info!(node_id = %node_id, run_id = %run_id, exit_code, "received ScriptResult");
+                                if let Some(tx) = state.pending_scripts.write().await.remove(&run_id) {
+                                    let _ = tx.send(ScriptRunOutcome {
+                                        stdout,
+                                        stderr,
+                                        exit_code,
+                                    });
+                                } else {
+                                    let _ = db::finish_script_run(
+                                        &state.db, run_id, exit_code, &stdout, &stderr,
+                                    )
+                                    .await;
+                                }
+                            }
+                            ControlMessage::AgentUpdateStatus {
+                                target_version,
+                                success,
+                                message,
+                            } => {
+                                info!(
+                                    node_id = %node_id,
+                                    target_version = %target_version,
+                                    success,
+                                    message = %message,
+                                    "received AgentUpdateStatus"
+                                );
+                                db::write_audit_log(
+                                    &state.db,
+                                    None,
+                                    &hostname,
+                                    if success { "agent.update_ok" } else { "agent.update_failed" },
+                                    &node_id.to_string(),
+                                    None,
+                                    &format!("v{target_version}: {message}"),
+                                )
+                                .await;
+                            }
+                            ControlMessage::AgentLogs { request_id, lines } => {
+                                if let Some(tx) = state.pending_logs.write().await.remove(&request_id) {
+                                    let _ = tx.send(lines);
+                                }
+                            }
+                            other => {
+                                debug!(node_id = %node_id, ?other, "received control message");
+                            }
+                        },
+                        Ok(None) => {
+                            info!(node_id = %node_id, hostname = %hostname, "agent control stream closed");
+                            break;
+                        }
+                        Err(err) => {
+                            warn!(node_id = %node_id, hostname = %hostname, "error reading control stream: {err}");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    state.agents.write().await.remove(&node_id);
+    let _ = db::set_node_status(&state.db, node_id, "offline", None).await;
+    info!(node_id = %node_id, "agent disconnected and marked offline");
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: Live Web Terminal + Asciicast v2 Zstd Recording
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct TerminalQuery {
+    cols: Option<u16>,
+    rows: Option<u16>,
+    shell: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum BrowserTerminalControl {
+    Resize { cols: u16, rows: u16 },
+}
+
+async fn ensure_node_access(
+    state: &AppState,
+    user: &AuthUser,
+    node_id: Uuid,
+) -> Result<(), Response> {
+    if user.role == Role::Admin || user.allowed_tags.is_empty() {
+        return Ok(());
+    }
+    let tags = db::get_node_tags(&state.db, node_id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if user.can_access_node(&tags) {
+        Ok(())
+    } else {
+        Err((
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "node is outside your allowed tag scope"
+            })),
+        )
+            .into_response())
+    }
+}
+
+async fn ws_terminal_handler(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+    Query(query): Query<TerminalQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+
+    let agent = state.agents.read().await.get(&node_id).cloned();
+    let Some(agent) = agent else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline or unknown" })),
+        )
+            .into_response();
+    };
+
+    let cols = query.cols.unwrap_or(120);
+    let rows = query.rows.unwrap_or(36);
+    let shell = query.shell;
+    let ip = peer_addr.ip().to_string();
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "terminal.open",
+        &node_id.to_string(),
+        Some(&ip),
+        &format!("hostname={} {}x{}", agent.hostname, cols, rows),
+    )
+    .await;
+
+    ws.on_upgrade(move |socket| {
+        handle_terminal_ws(state, agent, socket, cols, rows, user.username, shell)
+    })
+}
+
+async fn handle_terminal_ws(
+    state: AppState,
+    agent: ConnectedAgent,
+    mut ws: WebSocket,
+    cols: u16,
+    rows: u16,
+    user_id: String,
+    shell: Option<String>,
+) {
+    let mut pty_stream = match agent.yamux.open_stream().await {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = ws
+                .send(WsMessage::Text(format!("Failed to open agent stream: {err}\r\n").into()))
+                .await;
+            return;
+        }
+    };
+
+    let header = StreamOpenHeader::Pty { cols, rows, shell };
+    if let Err(err) = write_json_frame(&mut pty_stream, &header, MAX_CONTROL_FRAME_BYTES).await {
+        let _ = ws
+            .send(WsMessage::Text(format!("Failed to send PTY header: {err}\r\n").into()))
+            .await;
+        return;
+    }
+
+    match read_json_frame::<_, StreamOpenAck>(&mut pty_stream, MAX_CONTROL_FRAME_BYTES).await {
+        Ok(Some(StreamOpenAck::Ok)) => {}
+        Ok(Some(StreamOpenAck::Error { message })) => {
+            let _ = ws
+                .send(WsMessage::Text(format!("Agent PTY error: {message}\r\n").into()))
+                .await;
+            return;
+        }
+        other => {
+            warn!(node_id = %agent.node_id, ?other, "unexpected PTY handshake response");
+            return;
+        }
+    }
+
+    let session_id = Uuid::new_v4();
+    let mut recorder = match AsciicastRecorder::create(&state.recordings_dir, session_id, cols, rows)
+    {
+        Ok(rec) => {
+            let path_str = rec.path().to_string_lossy().into_owned();
+            let _ = db::insert_terminal_session(
+                &state.db,
+                session_id,
+                agent.node_id,
+                &user_id,
+                &path_str,
+            )
+            .await;
+            Some(rec)
+        }
+        Err(err) => {
+            warn!(session_id = %session_id, "failed to initialize asciicast recorder: {err}");
+            None
+        }
+    };
+
+    let (mut pty_read, mut pty_write) = AsyncReadExt::split(pty_stream);
+    let (mut ws_tx, mut ws_rx) = ws.split();
+    let mut recording_paused_echo = false;
+
+    loop {
+        tokio::select! {
+            frame_res = read_pty_output_frame(&mut pty_read) => {
+                match frame_res {
+                    Ok(Some(PtyOutputFrame::Output(chunk))) => {
+                        if recording_paused_echo {
+                            recording_paused_echo = false;
+                            if let Some(rec) = recorder.as_mut() {
+                                let _ = rec.record_output(b"\r\n[parallax: recording resumed]\r\n");
+                            }
+                        }
+                        if let Some(rec) = recorder.as_mut() {
+                            let _ = rec.record_output(&chunk);
+                        }
+                        if ws_tx.send(WsMessage::Binary(Bytes::from(chunk))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Some(PtyOutputFrame::SensitiveOutput(chunk))) => {
+                        // PTY echo is disabled (e.g. sudo/passwd/ssh prompt): forward live
+                        // to browser, but pause Asciicast recording so secrets are never written.
+                        if !recording_paused_echo {
+                            recording_paused_echo = true;
+                            if let Some(rec) = recorder.as_mut() {
+                                let _ = rec.record_output(
+                                    b"\r\n[parallax: recording paused while terminal echo is off]\r\n",
+                                );
+                            }
+                        }
+                        if ws_tx.send(WsMessage::Binary(Bytes::from(chunk))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            ws_msg = ws_rx.next() => {
+                match ws_msg {
+                    Some(Ok(WsMessage::Binary(data))) => {
+                        if write_pty_frame(&mut pty_write, &PtyFrame::Data(data.to_vec())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if let Ok(BrowserTerminalControl::Resize { cols, rows }) =
+                            serde_json::from_str::<BrowserTerminalControl>(&text)
+                        {
+                            if write_pty_frame(&mut pty_write, &PtyFrame::Resize(PtyResize { cols, rows }))
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        } else if write_pty_frame(&mut pty_write, &PtyFrame::Data(text.as_bytes().to_vec()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Some(Ok(WsMessage::Close(_))) | None => break,
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+
+    if let Some(rec) = recorder {
+        let _ = rec.finish();
+    }
+    let _ = db::finish_terminal_session(&state.db, session_id).await;
+}
+
+async fn get_recordings(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::list_terminal_sessions(&state.db).await {
+        Ok(sessions) => Json(sessions).into_response(),
+        Err(err) => {
+            error!("failed to list recordings: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn get_recording_cast(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(session_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    let path_str = match db::get_terminal_session_path(&state.db, session_id).await {
+        Ok(Some(p)) => p,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+
+    let path = PathBuf::from(path_str);
+    match tokio::task::spawn_blocking(move || read_decompressed_cast(&path)).await {
+        Ok(Ok(bytes)) => (
+            StatusCode::OK,
+            [(
+                header::CONTENT_TYPE,
+                "application/x-asciicast; charset=utf-8",
+            )],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err(err)) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("recording unavailable: {err}") })),
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Ephemeral TCP Port Tunnels
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct TunnelQuery {
+    host: Option<String>,
+    port: u16,
+}
+
+async fn ws_tunnel_handler(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+    Query(query): Query<TunnelQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+
+    let agent = state.agents.read().await.get(&node_id).cloned();
+    let Some(agent) = agent else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline or unknown" })),
+        )
+            .into_response();
+    };
+
+    let target_host = query.host.unwrap_or_else(|| "127.0.0.1".to_string());
+    let target_port = query.port;
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "tunnel.open",
+        &node_id.to_string(),
+        Some(&peer_addr.ip().to_string()),
+        &format!("target={target_host}:{target_port}"),
+    )
+    .await;
+
+    ws.on_upgrade(move |socket| handle_tunnel_ws(agent, socket, target_host, target_port))
+}
+
+async fn handle_tunnel_ws(
+    agent: ConnectedAgent,
+    mut socket: WebSocket,
+    target_host: String,
+    target_port: u16,
+) {
+    let mut agent_stream = match agent.yamux.open_stream().await {
+        Ok(s) => s,
+        Err(_) => {
+            let _ = socket.close().await;
+            return;
+        }
+    };
+
+    let header = StreamOpenHeader::Tunnel(TunnelRequest {
+        target_host: target_host.clone(),
+        target_port,
+    });
+    if write_json_frame(&mut agent_stream, &header, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .is_err()
+    {
+        let _ = socket.close().await;
+        return;
+    }
+
+    match read_json_frame::<_, StreamOpenAck>(&mut agent_stream, MAX_CONTROL_FRAME_BYTES).await {
+        Ok(Some(StreamOpenAck::Ok)) => {}
+        _ => {
+            let _ = socket.close().await;
+            return;
+        }
+    }
+
+    let mut client_compat = WsByteStream::new(socket).compat();
+    let mut agent_compat = agent_stream.compat();
+    let _ = tokio::io::copy_bidirectional(&mut client_compat, &mut agent_compat).await;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5A: Bulk Script Execution
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct CreateScriptRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+    content: String,
+}
+
+async fn get_scripts(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::list_scripts(&state.db).await {
+        Ok(scripts) => Json(scripts).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn post_script(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateScriptRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::create_script(&state.db, &req.name, &req.description, &req.content).await {
+        Ok(record) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "script.create",
+                &record.id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                &record.name,
+            )
+            .await;
+            (StatusCode::CREATED, Json(record)).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn get_script_runs(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::list_script_runs(&state.db).await {
+        Ok(runs) => Json(runs).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct BulkScriptRunRequest {
+    node_ids: Vec<Uuid>,
+    command: String,
+    script_id: Option<Uuid>,
+    timeout_secs: Option<u64>,
+}
+
+async fn run_bulk_script(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<BulkScriptRunRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "script.run",
+        &format!("{} nodes", req.node_ids.len()),
+        Some(&peer_addr.ip().to_string()),
+        &req.command,
+    )
+    .await;
+
+    let timeout_duration = Duration::from_secs(req.timeout_secs.unwrap_or(30).clamp(1, 300));
+    let mut handles = Vec::new();
+
+    for node_id in req.node_ids {
+        let state = state.clone();
+        let command = req.command.clone();
+        let script_id = req.script_id;
+
+        handles.push(tokio::spawn(async move {
+            let run_id = Uuid::new_v4();
+            let started_at =
+                db::insert_script_run(&state.db, run_id, script_id, node_id, &command)
+                    .await
+                    .unwrap_or_default();
+
+            let agent = state.agents.read().await.get(&node_id).cloned();
+            let Some(agent) = agent else {
+                let stderr = "node is offline".to_string();
+                let ended_at = db::finish_script_run(&state.db, run_id, -1, "", &stderr)
+                    .await
+                    .ok();
+                return ScriptRunRecord {
+                    id: run_id,
+                    script_id,
+                    node_id,
+                    command,
+                    exit_code: Some(-1),
+                    stdout: String::new(),
+                    stderr,
+                    started_at,
+                    ended_at,
+                };
+            };
+
+            let (tx, rx) = oneshot::channel();
+            state.pending_scripts.write().await.insert(run_id, tx);
+
+            if agent
+                .control_tx
+                .send(ControlMessage::RunScript {
+                    run_id,
+                    command: command.clone(),
+                })
+                .await
+                .is_err()
+            {
+                state.pending_scripts.write().await.remove(&run_id);
+                let stderr = "failed to send command to agent".to_string();
+                let ended_at = db::finish_script_run(&state.db, run_id, -1, "", &stderr)
+                    .await
+                    .ok();
+                return ScriptRunRecord {
+                    id: run_id,
+                    script_id,
+                    node_id,
+                    command,
+                    exit_code: Some(-1),
+                    stdout: String::new(),
+                    stderr,
+                    started_at,
+                    ended_at,
+                };
+            }
+
+            let outcome = match timeout(timeout_duration, rx).await {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(_)) => ScriptRunOutcome {
+                    stdout: String::new(),
+                    stderr: "agent disconnected during script execution".to_string(),
+                    exit_code: -1,
+                },
+                Err(_) => {
+                    state.pending_scripts.write().await.remove(&run_id);
+                    ScriptRunOutcome {
+                        stdout: String::new(),
+                        stderr: format!(
+                            "script execution timed out after {}s",
+                            timeout_duration.as_secs()
+                        ),
+                        exit_code: 124,
+                    }
+                }
+            };
+
+            let ended_at = db::finish_script_run(
+                &state.db,
+                run_id,
+                outcome.exit_code,
+                &outcome.stdout,
+                &outcome.stderr,
+            )
+            .await
+            .ok();
+
+            ScriptRunRecord {
+                id: run_id,
+                script_id,
+                node_id,
+                command,
+                exit_code: Some(outcome.exit_code),
+                stdout: outcome.stdout,
+                stderr: outcome.stderr,
+                started_at,
+                ended_at,
+            }
+        }));
+    }
+
+    let mut results = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if let Ok(record) = handle.await {
+            results.push(record);
+        }
+    }
+
+    Json(results).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5B: File Manager
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct FilePathQuery {
+    path: Option<String>,
+}
+
+async fn send_file_request(
+    state: &AppState,
+    node_id: Uuid,
+    req: FileRequest,
+) -> Result<FileResponse, (StatusCode, String)> {
+    let agent = state
+        .agents
+        .read()
+        .await
+        .get(&node_id)
+        .cloned()
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "node is offline or unknown".to_string()))?;
+
+    let mut stream = agent
+        .yamux
+        .open_stream()
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("open stream failed: {e}")))?;
+
+    write_json_frame(
+        &mut stream,
+        &StreamOpenHeader::FileTransfer,
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await
+    .map_err(|e| (StatusCode::BAD_GATEWAY, format!("header write failed: {e}")))?;
+
+    match read_json_frame::<_, StreamOpenAck>(&mut stream, MAX_CONTROL_FRAME_BYTES).await {
+        Ok(Some(StreamOpenAck::Ok)) => {}
+        Ok(Some(StreamOpenAck::Error { message })) => return Err((StatusCode::BAD_GATEWAY, message)),
+        _ => {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "invalid file stream handshake".to_string(),
+            ));
+        }
+    }
+
+    write_json_frame(&mut stream, &req, MAX_FILE_FRAME_BYTES)
+        .await
+        .map_err(|e| (StatusCode::BAD_GATEWAY, format!("request write failed: {e}")))?;
+
+    match read_json_frame::<_, FileResponse>(&mut stream, MAX_FILE_FRAME_BYTES).await {
+        Ok(Some(resp)) => Ok(resp),
+        Ok(None) => Err((
+            StatusCode::BAD_GATEWAY,
+            "agent closed file stream unexpectedly".to_string(),
+        )),
+        Err(err) => Err((
+            StatusCode::BAD_GATEWAY,
+            format!("failed to read file response: {err}"),
+        )),
+    }
+}
+
+async fn list_node_files(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(node_id): Path<Uuid>,
+    Query(query): Query<FilePathQuery>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    let path = query.path.unwrap_or_else(|| ".".to_string());
+    match send_file_request(&state, node_id, FileRequest::List { path }).await {
+        Ok(FileResponse::Entries { path, entries }) => {
+            Json(serde_json::json!({ "path": path, "entries": entries })).into_response()
+        }
+        Ok(FileResponse::Error { message }) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Ok(_) => StatusCode::BAD_GATEWAY.into_response(),
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn download_node_file(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+    Query(query): Query<FilePathQuery>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    let Some(path) = query.path.filter(|p| !p.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "missing ?path=..." })),
+        )
+            .into_response();
+    };
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "file.download",
+        &node_id.to_string(),
+        Some(&peer_addr.ip().to_string()),
+        &path,
+    )
+    .await;
+
+    match send_file_request(&state, node_id, FileRequest::Download { path }).await {
+        Ok(FileResponse::FileData { name, data }) => {
+            let safe_name = name.replace('"', "_");
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{safe_name}\""),
+                    ),
+                ],
+                data,
+            )
+                .into_response()
+        }
+        Ok(FileResponse::Error { message }) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Ok(_) => StatusCode::BAD_GATEWAY.into_response(),
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn upload_node_file(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+    Query(query): Query<FilePathQuery>,
+    body: Bytes,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    let Some(path) = query.path.filter(|p| !p.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "missing ?path=..." })),
+        )
+            .into_response();
+    };
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "file.upload",
+        &node_id.to_string(),
+        Some(&peer_addr.ip().to_string()),
+        &format!("{path} ({} bytes)", body.len()),
+    )
+    .await;
+
+    match send_file_request(
+        &state,
+        node_id,
+        FileRequest::Upload {
+            path,
+            data: body.to_vec(),
+        },
+    )
+    .await
+    {
+        Ok(FileResponse::Uploaded { path, bytes }) => {
+            Json(serde_json::json!({ "status": "uploaded", "path": path, "bytes": bytes }))
+                .into_response()
+        }
+        Ok(FileResponse::Error { message }) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Ok(_) => StatusCode::BAD_GATEWAY.into_response(),
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Admin: Enrollment Tokens, Users, API Keys & Audit Logs
+// ---------------------------------------------------------------------------
+
+async fn get_enrollment_tokens(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::list_enrollment_tokens(&state.db).await {
+        Ok(tokens) => Json(tokens).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateEnrollmentTokenRequest {
+    max_uses: Option<i64>,
+    ttl_hours: Option<i64>,
+    #[serde(default)]
+    default_tags: Vec<String>,
+}
+
+async fn post_enrollment_token(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateEnrollmentTokenRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::create_enrollment_token(
+        &state.db,
+        req.max_uses.unwrap_or(10),
+        req.ttl_hours.unwrap_or(24 * 7),
+        req.default_tags,
+    )
+    .await
+    {
+        Ok(record) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "enrollment_token.create",
+                &record.token[..record.token.len().min(16)],
+                Some(&peer_addr.ip().to_string()),
+                &format!("max_uses={}", record.max_uses),
+            )
+            .await;
+            (StatusCode::CREATED, Json(record)).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn remove_enrollment_token(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::delete_enrollment_token(&state.db, &token).await {
+        Ok(true) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "enrollment_token.delete",
+                &token[..token.len().min(16)],
+                Some(&peer_addr.ip().to_string()),
+                "token revoked",
+            )
+            .await;
+            Json(serde_json::json!({ "status": "deleted" })).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn get_roles(user: AuthUser) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    Json(serde_json::json!([
+        {
+            "role": "admin",
+            "title": "Administrator",
+            "description": "Full control over fleet, security policies, users, API keys, and file uploads.",
+            "permissions": [
+                "Manage users, roles & tag scopes",
+                "Create & revoke enrollment tokens and CLI API keys",
+                "Upload files, edit node tags & remove nodes",
+                "Open live terminals, port tunnels & run bulk scripts",
+                "View telemetry, session replays & audit logs"
+            ]
+        },
+        {
+            "role": "operator",
+            "title": "Operator",
+            "description": "Day-to-day operations on permitted nodes without modifying IAM or fleet membership.",
+            "permissions": [
+                "Open live interactive PTY terminals (recorded)",
+                "Open ephemeral TCP port tunnels via CLI",
+                "Execute bulk scripts on permitted nodes",
+                "Browse & download remote files",
+                "View telemetry, session replays & audit logs"
+            ]
+        },
+        {
+            "role": "viewer",
+            "title": "Viewer / Auditor",
+            "description": "Read-only observability for monitoring dashboards, replays, and compliance review.",
+            "permissions": [
+                "View live fleet status & telemetry charts",
+                "Watch historical Asciicast session replays",
+                "Inspect script execution history",
+                "Read security audit logs"
+            ]
+        }
+    ]))
+    .into_response()
+}
+
+async fn get_users(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::list_users(&state.db).await {
+        Ok(users) => Json(users).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateUserRequest {
+    username: String,
+    #[serde(default)]
+    display_name: String,
+    password: String,
+    role: Role,
+    #[serde(default)]
+    allowed_tags: Vec<String>,
+}
+
+async fn post_user(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateUserRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    let uname = req.username.trim();
+    if uname.len() < 2 || req.password.len() < 8 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "username >= 2 chars, password >= 8 chars" })),
+        )
+            .into_response();
+    }
+    let Ok(pw_hash) = hash_password(&req.password) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    match db::create_user(
+        &state.db,
+        uname,
+        &req.display_name,
+        &pw_hash,
+        req.role,
+        &req.allowed_tags,
+    )
+    .await
+    {
+        Ok(created) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "user.create",
+                &created.username,
+                Some(&peer_addr.ip().to_string()),
+                &format!("role={} tags={:?}", created.role.as_str(), created.allowed_tags),
+            )
+            .await;
+            (StatusCode::CREATED, Json(created)).into_response()
+        }
+        Err(_) => (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "username already exists" })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchUserRequest {
+    display_name: Option<String>,
+    role: Option<Role>,
+    disabled: Option<bool>,
+    allowed_tags: Option<Vec<String>>,
+    password: Option<String>,
+}
+
+async fn patch_user(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(target_user_id): Path<Uuid>,
+    Json(req): Json<PatchUserRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+
+    if user.id == target_user_id {
+        if req.disabled == Some(true) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "cannot disable your own active account" })),
+            )
+                .into_response();
+        }
+        if let Some(new_role) = req.role {
+            if new_role != Role::Admin {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "cannot demote your own admin role" })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
+    let new_pw_hash = if let Some(pw) = req.password.as_deref().filter(|p| !p.is_empty()) {
+        if pw.len() < 8 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "password must be at least 8 characters" })),
+            )
+                .into_response();
+        }
+        match hash_password(pw) {
+            Ok(h) => Some(h),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    } else {
+        None
+    };
+
+    match db::update_user(
+        &state.db,
+        target_user_id,
+        req.display_name.as_deref(),
+        req.role,
+        req.disabled,
+        req.allowed_tags.as_deref(),
+        new_pw_hash.as_deref(),
+    )
+    .await
+    {
+        Ok(true) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "user.update",
+                &target_user_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                &format!(
+                    "role={:?} disabled={:?} pw_reset={}",
+                    req.role,
+                    req.disabled,
+                    new_pw_hash.is_some()
+                ),
+            )
+            .await;
+            Json(serde_json::json!({ "status": "updated" })).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            error!("update_user failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn revoke_sessions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(target_user_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::revoke_user_sessions(&state.db, target_user_id).await {
+        Ok(revoked) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "user.revoke_sessions",
+                &target_user_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                &format!("revoked={revoked}"),
+            )
+            .await;
+            Json(serde_json::json!({ "status": "revoked", "count": revoked })).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn remove_user(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(target_user_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    if user.id == target_user_id {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "cannot delete your own active account" })),
+        )
+            .into_response();
+    }
+    match db::delete_user(&state.db, target_user_id).await {
+        Ok(true) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "user.delete",
+                &target_user_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                "user deleted",
+            )
+            .await;
+            Json(serde_json::json!({ "status": "deleted" })).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn get_api_keys(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::list_api_keys(&state.db).await {
+        Ok(keys) => Json(keys).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateApiKeyRequest {
+    name: String,
+    role: Option<Role>,
+}
+
+async fn post_api_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateApiKeyRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    let role = req.role.unwrap_or(Role::Operator);
+    match db::create_api_key(&state.db, user.id, req.name.trim(), role).await {
+        Ok((record, raw_key)) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "api_key.create",
+                &record.name,
+                Some(&peer_addr.ip().to_string()),
+                &format!("role={} prefix={}", record.role.as_str(), record.key_prefix),
+            )
+            .await;
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "key": record, "token": raw_key })),
+            )
+                .into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn remove_api_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(key_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::delete_api_key(&state.db, key_id).await {
+        Ok(true) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "api_key.delete",
+                &key_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                "api key revoked",
+            )
+            .await;
+            Json(serde_json::json!({ "status": "deleted" })).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn get_audit_logs(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::list_audit_logs(&state.db).await {
+        Ok(logs) => Json(logs).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// High-Value & Hardening Endpoints: Revoke, WoL, Self-Update, Alerts, SSH Keys, VNC
+// ---------------------------------------------------------------------------
+
+async fn revoke_node(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::revoke_node_token(&state.db, node_id).await {
+        Ok(true) => {
+            if let Some(agent) = state.agents.write().await.remove(&node_id) {
+                let _ = agent.disconnect_tx.send(true);
+            }
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "node.revoke_token",
+                &node_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                "node token revoked and active session terminated",
+            )
+            .await;
+            Json(serde_json::json!({ "status": "revoked" })).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct WolRequest {
+    mac_address: String,
+    broadcast_addr: Option<String>,
+}
+
+async fn wake_on_lan(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(relay_node_id): Path<Uuid>,
+    Json(req): Json<WolRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, relay_node_id).await {
+        return resp;
+    }
+    let agent = state.agents.read().await.get(&relay_node_id).cloned();
+    let Some(agent) = agent else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "relay node is offline" })),
+        )
+            .into_response();
+    };
+
+    if agent
+        .control_tx
+        .send(ControlMessage::WakeOnLan {
+            mac_address: req.mac_address.clone(),
+            broadcast_addr: req.broadcast_addr.clone(),
+        })
+        .await
+        .is_err()
+    {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "node.wol",
+        &relay_node_id.to_string(),
+        Some(&peer_addr.ip().to_string()),
+        &format!("mac={}", req.mac_address),
+    )
+    .await;
+
+    Json(serde_json::json!({
+        "status": "sent",
+        "relay_node": agent.hostname,
+        "mac_address": req.mac_address,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct AgentUpdateRequest {
+    node_ids: Vec<Uuid>,
+    download_url: String,
+    sha256: String,
+    target_version: String,
+}
+
+async fn trigger_agent_update(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<AgentUpdateRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    let agents = state.agents.read().await.clone();
+    let mut dispatched = Vec::new();
+    let mut skipped = Vec::new();
+
+    for node_id in req.node_ids {
+        if let Some(agent) = agents.get(&node_id) {
+            if agent
+                .control_tx
+                .send(ControlMessage::AgentUpdate {
+                    download_url: req.download_url.clone(),
+                    sha256: req.sha256.clone(),
+                    target_version: req.target_version.clone(),
+                })
+                .await
+                .is_ok()
+            {
+                dispatched.push(node_id);
+                continue;
+            }
+        }
+        skipped.push(node_id);
+    }
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "agent.update_dispatch",
+        &format!("{} nodes", dispatched.len()),
+        Some(&peer_addr.ip().to_string()),
+        &format!("v{} url={}", req.target_version, req.download_url),
+    )
+    .await;
+
+    Json(serde_json::json!({
+        "dispatched": dispatched,
+        "skipped": skipped,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateAlertRequest {
+    name: String,
+    metric: String,
+    threshold: f64,
+    webhook_url: String,
+    #[serde(default = "default_webhook_type")]
+    webhook_type: String,
+}
+
+fn default_webhook_type() -> String {
+    "generic".to_string()
+}
+
+async fn get_alerts(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::list_alert_rules(&state.db).await {
+        Ok(rules) => Json(rules).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn post_alert(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateAlertRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::create_alert_rule(
+        &state.db,
+        req.name.trim(),
+        req.metric.trim(),
+        req.threshold,
+        req.webhook_url.trim(),
+        req.webhook_type.trim(),
+    )
+    .await
+    {
+        Ok(rule) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "alert.create",
+                &rule.name,
+                Some(&peer_addr.ip().to_string()),
+                &format!("{} >= {}", rule.metric, rule.threshold),
+            )
+            .await;
+            (StatusCode::CREATED, Json(rule)).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn remove_alert(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(rule_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::delete_alert_rule(&state.db, rule_id).await {
+        Ok(true) => Json(serde_json::json!({ "status": "deleted" })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn test_alert(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(rule_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    let Ok(Some(rule)) = db::get_alert_rule(&state.db, rule_id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let client = reqwest::Client::new();
+    match alerts::send_webhook(
+        &client,
+        &rule,
+        &format!("Parallax Test Alert: {}", rule.name),
+        "This is a test notification from your Parallax Control Plane.",
+    )
+    .await
+    {
+        Ok(()) => Json(serde_json::json!({ "status": "sent" })).into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateSshKeyRequest {
+    name: String,
+    public_key: String,
+}
+
+async fn get_ssh_keys(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::list_ssh_keys(&state.db).await {
+        Ok(keys) => Json(keys).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn post_ssh_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateSshKeyRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    let key = req.public_key.trim();
+    if !(key.starts_with("ssh-") || key.starts_with("ecdsa-") || key.starts_with("sk-"))
+        || key.contains('\n')
+        || key.contains('\r')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid single-line SSH public key" })),
+        )
+            .into_response();
+    }
+    match db::create_ssh_key(&state.db, &req.name, key).await {
+        Ok(record) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "ssh_key.create",
+                &record.name,
+                Some(&peer_addr.ip().to_string()),
+                &record.fingerprint,
+            )
+            .await;
+            (StatusCode::CREATED, Json(record)).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn remove_ssh_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(key_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::delete_ssh_key(&state.db, key_id).await {
+        Ok(true) => Json(serde_json::json!({ "status": "deleted" })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeploySshKeyRequest {
+    node_ids: Vec<Uuid>,
+    action: String, // "add" | "remove"
+}
+
+async fn deploy_ssh_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(key_id): Path<Uuid>,
+    Json(req): Json<DeploySshKeyRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    let Ok(Some(key)) = db::get_ssh_key(&state.db, key_id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Escape single quotes safely for POSIX sh.
+    let escaped_key = key.public_key.replace('\'', "'\\''");
+    let command = match req.action.as_str() {
+        "remove" => format!(
+            "mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && grep -v -F -- '{escaped_key}' ~/.ssh/authorized_keys > ~/.ssh/authorized_keys.tmp || true && mv ~/.ssh/authorized_keys.tmp ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && echo 'Key removed'"
+        ),
+        _ => format!(
+            "mkdir -p ~/.ssh && chmod 700 ~/.ssh && touch ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys && (grep -q -F -- '{escaped_key}' ~/.ssh/authorized_keys || printf '%s\\n' '{escaped_key}' >> ~/.ssh/authorized_keys) && echo 'Key deployed'"
+        ),
+    };
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "ssh_key.deploy",
+        &key.name,
+        Some(&peer_addr.ip().to_string()),
+        &format!("action={} nodes={}", req.action, req.node_ids.len()),
+    )
+    .await;
+
+    run_bulk_script(
+        user,
+        State(state),
+        ConnectInfo(peer_addr),
+        Json(BulkScriptRunRequest {
+            node_ids: req.node_ids,
+            command,
+            script_id: None,
+            timeout_secs: Some(15),
+        }),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct VncQuery {
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+async fn ws_vnc_handler(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+    Query(query): Query<VncQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let agent = state.agents.read().await.get(&node_id).cloned();
+    let Some(agent) = agent else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline or unknown" })),
+        )
+            .into_response();
+    };
+    let target_host = query.host.unwrap_or_else(|| "127.0.0.1".to_string());
+    let target_port = query.port.unwrap_or(5900);
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "vnc.open",
+        &node_id.to_string(),
+        Some(&peer_addr.ip().to_string()),
+        &format!("target={target_host}:{target_port}"),
+    )
+    .await;
+
+    ws.protocols(["binary"])
+        .on_upgrade(move |socket| handle_tunnel_ws(agent, socket, target_host, target_port))
+}
+
+// ---------------------------------------------------------------------------
+// 2FA (TOTP), Recording Pin/Delete, Maintenance Mode & Agent Logs
+// ---------------------------------------------------------------------------
+
+async fn totp_setup(user: AuthUser, State(state): State<AppState>) -> Response {
+    match generate_totp_setup(&user.username) {
+        Ok((secret, otpauth_url, qr_base64)) => {
+            if db::set_user_totp_secret(&state.db, user.id, &secret)
+                .await
+                .is_err()
+            {
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            Json(serde_json::json!({
+                "secret": secret,
+                "otpauth_url": otpauth_url,
+                "qr_base64": qr_base64,
+            }))
+            .into_response()
+        }
+        Err(err) => {
+            error!("TOTP setup failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct TotpCodeRequest {
+    code: String,
+}
+
+async fn totp_verify(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<TotpCodeRequest>,
+) -> Response {
+    let Ok(Some(secret)) = db::get_user_totp_secret(&state.db, user.id).await else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "run /api/v1/auth/2fa/setup first" })),
+        )
+            .into_response();
+    };
+    if !verify_totp_code(&user.username, &secret, &req.code) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid 6-digit TOTP code" })),
+        )
+            .into_response();
+    }
+    if db::enable_user_totp(&state.db, user.id).await.is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "auth.2fa_enabled",
+        &user.username,
+        Some(&peer_addr.ip().to_string()),
+        "TOTP 2FA enabled",
+    )
+    .await;
+    Json(serde_json::json!({ "status": "enabled" })).into_response()
+}
+
+async fn totp_disable(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<TotpCodeRequest>,
+) -> Response {
+    let Ok(Some(secret)) = db::get_user_totp_secret(&state.db, user.id).await else {
+        return Json(serde_json::json!({ "status": "disabled" })).into_response();
+    };
+    if !verify_totp_code(&user.username, &secret, &req.code) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "invalid 6-digit TOTP code" })),
+        )
+            .into_response();
+    }
+    let _ = db::disable_user_totp(&state.db, user.id).await;
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "auth.2fa_disabled",
+        &user.username,
+        Some(&peer_addr.ip().to_string()),
+        "TOTP 2FA disabled",
+    )
+    .await;
+    Json(serde_json::json!({ "status": "disabled" })).into_response()
+}
+
+#[derive(Deserialize)]
+struct PinRecordingRequest {
+    pinned: bool,
+}
+
+async fn pin_recording(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(session_id): Path<Uuid>,
+    Json(req): Json<PinRecordingRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    match db::set_recording_pinned(&state.db, session_id, req.pinned).await {
+        Ok(true) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                if req.pinned { "recording.pin" } else { "recording.unpin" },
+                &session_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                "",
+            )
+            .await;
+            Json(serde_json::json!({ "status": "updated", "pinned": req.pinned })).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn delete_recording(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(session_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::delete_terminal_session(&state.db, session_id).await {
+        Ok(Some(path)) => {
+            let _ = tokio::fs::remove_file(&path).await;
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "recording.delete",
+                &session_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                &path,
+            )
+            .await;
+            Json(serde_json::json!({ "status": "deleted" })).into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct MaintenanceRequest {
+    /// Minutes to silence alerts for this node (0 or null clears maintenance mode).
+    duration_minutes: Option<i64>,
+}
+
+async fn set_maintenance(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+    Json(req): Json<MaintenanceRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let until = req
+        .duration_minutes
+        .filter(|&m| m > 0)
+        .map(|m| (chrono::Utc::now() + chrono::Duration::minutes(m.clamp(1, 60 * 24 * 14))).to_rfc3339());
+
+    match db::set_node_maintenance(&state.db, node_id, until.as_deref()).await {
+        Ok(true) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "node.maintenance",
+                &node_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                until.as_deref().unwrap_or("cleared"),
+            )
+            .await;
+            Json(serde_json::json!({
+                "status": "updated",
+                "maintenance_until": until,
+            }))
+            .into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct NodeLogsQuery {
+    limit: Option<usize>,
+}
+
+async fn get_node_logs(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(node_id): Path<Uuid>,
+    Query(query): Query<NodeLogsQuery>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let agent = state.agents.read().await.get(&node_id).cloned();
+    let Some(agent) = agent else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline" })),
+        )
+            .into_response();
+    };
+
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_logs.write().await.insert(request_id, tx);
+
+    if agent
+        .control_tx
+        .send(ControlMessage::FetchAgentLogs {
+            request_id,
+            limit: Some(query.limit.unwrap_or(200).clamp(1, 200)),
+        })
+        .await
+        .is_err()
+    {
+        state.pending_logs.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+
+    match timeout(Duration::from_secs(10), rx).await {
+        Ok(Ok(lines)) => Json(serde_json::json!({ "lines": lines })).into_response(),
+        _ => {
+            state.pending_logs.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "timed out waiting for agent logs" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One-Liner Bash Installer
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct InstallQuery {
+    token: String,
+}
+
+async fn install_script(
+    State(state): State<AppState>,
+    Query(query): Query<InstallQuery>,
+) -> Response {
+    if query.token.is_empty()
+        || !query
+            .token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid enrollment token format\n",
+        )
+            .into_response();
+    }
+
+    let server_url = state.public_url.trim_end_matches('/');
+    let token = &query.token;
+
+    let script = format!(
+        r#"#!/usr/bin/env bash
+set -euo pipefail
+
+SERVER_URL="{server_url}"
+ENROLL_TOKEN="{token}"
+INSTALL_BIN="/usr/local/bin/parallax-agent"
+CONFIG_DIR="/etc/parallax"
+ENV_FILE="${{CONFIG_DIR}}/agent.env"
+SERVICE_FILE="/etc/systemd/system/parallax-agent.service"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "Please run this installer as root (e.g. via sudo)." >&2
+  exit 1
+fi
+
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+RAW_ARCH="$(uname -m)"
+case "$RAW_ARCH" in
+  x86_64|amd64) ARCH="x86_64" ;;
+  aarch64|arm64) ARCH="aarch64" ;;
+  *)
+    echo "Unsupported architecture: $RAW_ARCH" >&2
+    exit 1
+    ;;
+esac
+
+if [[ "$OS" != "linux" ]]; then
+  echo "Unsupported OS for systemd installer: $OS" >&2
+  exit 1
+fi
+
+echo "==> Installing parallax-agent (${{OS}}/${{ARCH}}) from ${{SERVER_URL}}"
+DOWNLOAD_URL="${{SERVER_URL}}/downloads/parallax-agent-${{OS}}-${{ARCH}}"
+curl -fsSL "$DOWNLOAD_URL" -o "$INSTALL_BIN"
+chmod 0755 "$INSTALL_BIN"
+
+mkdir -p "$CONFIG_DIR"
+chmod 0700 "$CONFIG_DIR"
+
+HOSTNAME_VAL="$(hostname)"
+OS_INFO="$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' || uname -sr)"
+
+echo "==> Enrolling node '${{HOSTNAME_VAL}}'..."
+ENROLL_RESP="$(curl -fsSL -X POST "${{SERVER_URL}}/api/v1/enroll" \
+  -H "Content-Type: application/json" \
+  -d "{{\"enrollment_token\":\"${{ENROLL_TOKEN}}\",\"hostname\":\"${{HOSTNAME_VAL}}\",\"os_info\":\"${{OS_INFO}}\",\"arch\":\"${{ARCH}}\"}}")"
+
+NODE_TOKEN="$(printf '%s' "$ENROLL_RESP" | sed -n 's/.*"node_token"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+if [[ -z "$NODE_TOKEN" ]]; then
+  echo "Failed to parse node_token from enrollment response: $ENROLL_RESP" >&2
+  exit 1
+fi
+
+cat > "$ENV_FILE" <<EOF
+PARALLAX_SERVER=${{SERVER_URL}}
+PARALLAX_TOKEN=${{NODE_TOKEN}}
+EOF
+chmod 0600 "$ENV_FILE"
+
+cat > "$SERVICE_FILE" <<'EOF'
+[Unit]
+Description=Parallax Node Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/parallax/agent.env
+ExecStart=/usr/local/bin/parallax-agent
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now parallax-agent.service
+echo "==> parallax-agent installed and running!"
+"#
+    );
+
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/x-shellscript; charset=utf-8")],
+        script,
+    )
+        .into_response()
+}

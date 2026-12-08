@@ -1,0 +1,24 @@
+[package]
+name = "parallax-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+tungstenite = ["dep:tokio-tungstenite"]
+axum-ws = ["dep:axum"]
+
+[dependencies]
+bytes.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+yamux.workspace = true
+
+tokio-tungstenite = { workspace = true, optional = true }
+axum = { workspace = true, optional = true }

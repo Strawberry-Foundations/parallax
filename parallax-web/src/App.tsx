@@ -1,0 +1,1154 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  Activity,
+  BellOff,
+  ChevronRight,
+  Copy,
+  Cpu,
+  FolderOpen,
+  HardDrive,
+  History,
+  LayoutDashboard,
+  LogOut,
+  MemoryStick,
+  Monitor,
+  Moon,
+  Network,
+  Palette,
+  Plus,
+  Power,
+  ScrollText,
+  Search,
+  Shield,
+  ShieldOff,
+  Sparkles,
+  Sun,
+  Tag,
+  Terminal,
+  Trash2,
+  Users,
+  Wrench,
+} from 'lucide-react';
+import { api, formatBytes, formatUptime } from './api';
+import { AdminView } from './components/AdminView';
+import { AgentLogsView } from './components/AgentLogsView';
+import { AuthScreen } from './components/AuthScreen';
+import { CommandPalette } from './components/CommandPalette';
+import { DashboardView } from './components/DashboardView';
+import { FilesView } from './components/FilesView';
+import { RecordingsView } from './components/RecordingsView';
+import { RingGauge } from './components/RingGauge';
+import { ScriptsView } from './components/ScriptsView';
+import { Sparkline } from './components/Sparkline';
+import { TerminalView } from './components/TerminalView';
+import { UsersRolesView } from './components/UsersRolesView';
+import { VncView } from './components/VncView';
+import { useI18n } from './i18n';
+import {
+  AMBIENT_OPTIONS,
+  applyTheme,
+  loadInitialAmbient,
+  loadInitialTheme,
+  type AmbientColor,
+  type ThemeMode,
+} from './theme';
+import type { AuthStatus, NodeSummary, TelemetryPayload } from './types';
+
+type GlobalSection = 'dashboard' | 'scripts' | 'replays' | 'users' | 'security';
+type NodeTab = 'overview' | 'terminal' | 'files' | 'vnc' | 'logs';
+
+type AppRoute =
+  | { kind: 'global'; section: GlobalSection }
+  | { kind: 'node'; nodeId: string; tab: NodeTab };
+
+export default function App() {
+  const { locale, setLocale, t } = useI18n();
+  const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
+  const [ambient, setAmbient] = useState<AmbientColor>(loadInitialAmbient);
+  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+
+  const [auth, setAuth] = useState<AuthStatus | null>(null);
+  const [route, setRoute] = useState<AppRoute>({ kind: 'global', section: 'dashboard' });
+  const [nodes, setNodes] = useState<NodeSummary[]>([]);
+  const [history, setHistory] = useState<TelemetryPayload[]>([]);
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
+  const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [customLocalPort, setCustomLocalPort] = useState('9000');
+  const [customRemotePort, setCustomRemotePort] = useState('9000');
+  const [tagDraft, setTagDraft] = useState('');
+  const [wolMac, setWolMac] = useState('');
+
+  useEffect(() => {
+    applyTheme(theme, ambient);
+  }, [theme, ambient]);
+
+  function showToast(msg: string) {
+    setToast(msg);
+    window.setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 2800);
+  }
+
+  async function refreshAuth() {
+    try {
+      const status = await api.authStatus();
+      setAuth(status);
+    } catch {
+      setAuth({ initialized: true, authenticated: false, user: null, public_url: location.origin });
+    }
+  }
+
+  useEffect(() => {
+    refreshAuth();
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdkOpen((o) => !o);
+      }
+      if (e.key === 'Escape') {
+        setCmdkOpen(false);
+        setThemeMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
+  useEffect(() => {
+    if (!auth?.authenticated) return;
+    let active = true;
+
+    async function pollNodes() {
+      try {
+        const list = await api.listNodes();
+        if (active) setNodes(list);
+      } catch {
+        // ignore transient polling error
+      }
+    }
+
+    pollNodes();
+    const id = window.setInterval(pollNodes, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [auth?.authenticated]);
+
+  const activeNodeId = route.kind === 'node' ? route.nodeId : null;
+
+  useEffect(() => {
+    if (!auth?.authenticated || !activeNodeId) {
+      setHistory([]);
+      return;
+    }
+    let active = true;
+
+    async function pollHistory() {
+      try {
+        const h = await api.nodeHistory(activeNodeId!);
+        if (active) setHistory(h);
+      } catch {
+        // ignore
+      }
+    }
+
+    pollHistory();
+    const id = window.setInterval(pollHistory, 2000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [auth?.authenticated, activeNodeId]);
+
+  const activeNode = useMemo(
+    () => (activeNodeId ? nodes.find((n) => n.id === activeNodeId) ?? null : null),
+    [nodes, activeNodeId]
+  );
+
+  useEffect(() => {
+    setTagDraft(activeNode?.tags.join(', ') ?? '');
+  }, [activeNode?.id]);
+
+  const filteredNodes = useMemo(() => {
+    const q = search.toLowerCase();
+    return nodes.filter((n) => {
+      if (statusFilter !== 'all' && n.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        n.hostname.toLowerCase().includes(q) ||
+        (n.ip_address ?? '').toLowerCase().includes(q) ||
+        n.tags.some((tag) => tag.toLowerCase().includes(q))
+      );
+    });
+  }, [nodes, search, statusFilter]);
+
+  if (!auth) {
+    return (
+      <div
+        className="min-h-screen m3-canvas flex items-center justify-center text-xs font-mono"
+        style={{ color: 'var(--md-on-surface-muted)' }}
+      >
+        {t('common.loading')}
+      </div>
+    );
+  }
+
+  if (!auth.authenticated || !auth.user) {
+    return (
+      <AuthScreen
+        initialized={auth.initialized}
+        theme={theme}
+        ambient={ambient}
+        onToggleTheme={() => setTheme((cur) => (cur === 'dark' ? 'light' : 'dark'))}
+        onChangeAmbient={setAmbient}
+        onSuccess={refreshAuth}
+      />
+    );
+  }
+
+  const user = auth.user;
+  const onlineCount = nodes.filter((n) => n.status === 'online').length;
+
+  function openNode(nodeId: string, tab: NodeTab = 'overview') {
+    setRoute({ kind: 'node', nodeId, tab });
+  }
+
+  function openGlobal(section: GlobalSection) {
+    setRoute({ kind: 'global', section });
+  }
+
+  function copyTunnel(localPort: number | string, remotePort: number | string) {
+    if (!activeNode) return;
+    const cmd = `parallax --server ${auth?.public_url || location.origin} tunnel ${activeNode.hostname} ${localPort}:127.0.0.1:${remotePort}`;
+    navigator.clipboard?.writeText(cmd);
+    showToast(`${t('common.copied')}: ${cmd}`);
+  }
+
+  async function saveTags() {
+    if (!activeNode) return;
+    const tags = tagDraft
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    try {
+      await api.updateNodeTags(activeNode.id, tags);
+      showToast(t('node.tagsUpdated'));
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update tags');
+    }
+  }
+
+  async function removeActiveNode() {
+    if (!activeNode) return;
+    if (!confirm(`${t('node.deleteConfirm')} (${activeNode.hostname})`)) return;
+    try {
+      await api.deleteNode(activeNode.id);
+      openGlobal('dashboard');
+      showToast(`${t('common.delete')}: ${activeNode.hostname}`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete node');
+    }
+  }
+
+  const cpuSeries = history.map((h) => h.cpu_usage_percent);
+  const ramSeries = history.map((h) =>
+    h.memory_total_bytes > 0 ? (h.memory_used_bytes / h.memory_total_bytes) * 100 : 0
+  );
+  const loadSeries = history.map((h) => h.load_avg_1m);
+
+  const globalNav: { id: GlobalSection; label: string; icon: typeof LayoutDashboard }[] = [
+    { id: 'dashboard', label: t('nav.dashboard'), icon: LayoutDashboard },
+    { id: 'scripts', label: t('nav.scripts'), icon: Wrench },
+    { id: 'replays', label: t('nav.replays'), icon: History },
+    { id: 'users', label: t('nav.users'), icon: Users },
+    { id: 'security', label: t('nav.security'), icon: Shield },
+  ];
+
+  const nodeTabs: { id: NodeTab; label: string; icon: typeof Activity }[] = [
+    { id: 'overview', label: t('nav.nodeOverview'), icon: Activity },
+    { id: 'terminal', label: t('nav.nodeTerminal'), icon: Terminal },
+    { id: 'files', label: t('nav.nodeFiles'), icon: FolderOpen },
+    { id: 'vnc', label: 'Desktop (VNC)', icon: Monitor },
+    { id: 'logs', label: 'Logs', icon: ScrollText },
+  ];
+
+  const currentGlobalTitle =
+    route.kind === 'global'
+      ? globalNav.find((g) => g.id === route.section)?.label ?? ''
+      : '';
+
+  const viewKey =
+    route.kind === 'global'
+      ? `global-${route.section}`
+      : `node-${route.nodeId}-${route.tab}`;
+
+  return (
+    <div className="h-screen flex m3-canvas overflow-hidden p-2.5 gap-2.5">
+      {/* Left Expressive Sidebar: Global Control Plane + Device Fleet */}
+      <aside
+        className="w-72 shrink-0 flex flex-col rounded-[28px] border overflow-hidden"
+        style={{
+          background: 'var(--md-surface-low)',
+          borderColor: 'var(--md-outline-variant)',
+          boxShadow: 'var(--md-elev-1)',
+        }}
+      >
+        {/* Brand Header */}
+        <button
+          onClick={() => openGlobal('dashboard')}
+          className="px-4 pt-4 pb-3 flex items-center justify-between text-left cursor-pointer"
+        >
+          <div className="flex items-center gap-2.5">
+            <div
+              className="w-9 h-9 rounded-2xl flex items-center justify-center shadow-sm"
+              style={{
+                background: 'var(--md-primary-container)',
+                color: 'var(--md-on-primary-container)',
+              }}
+            >
+              <Sparkles className="w-4 h-4" />
+            </div>
+            <div>
+              <div className="text-sm font-bold tracking-tight leading-none">Parallax</div>
+              <div
+                className="text-[11px] font-mono mt-1"
+                style={{ color: 'var(--md-on-surface-muted)' }}
+              >
+                {onlineCount}/{nodes.length} {t('nav.onlineCount')}
+              </div>
+            </div>
+          </div>
+        </button>
+
+        {/* Section 1: Global Control Plane Navigation */}
+        <div className="px-2.5 pb-3 space-y-1">
+          <div
+            className="px-3 pt-1 pb-1 text-[10px] font-bold uppercase tracking-wider"
+            style={{ color: 'var(--md-on-surface-muted)' }}
+          >
+            {t('nav.workspace')}
+          </div>
+          {globalNav.map((item) => {
+            const Icon = item.icon;
+            const active = route.kind === 'global' && route.section === item.id;
+            return (
+              <button
+                key={item.id}
+                onClick={() => openGlobal(item.id)}
+                className="w-full px-3.5 py-2 rounded-[18px] inline-flex items-center gap-2.5 text-xs font-semibold cursor-pointer transition-all duration-200"
+                style={
+                  active
+                    ? {
+                        background: 'var(--md-primary-container)',
+                        color: 'var(--md-on-primary-container)',
+                      }
+                    : {
+                        color: 'var(--md-on-surface-variant)',
+                      }
+                }
+              >
+                <Icon className="w-4 h-4 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Divider */}
+        <div className="mx-4 border-t" style={{ borderColor: 'var(--md-outline-variant)' }} />
+
+        {/* Section 2: Devices / Fleet */}
+        <div className="px-3 pt-3 pb-2 space-y-2">
+          <div className="flex items-center justify-between px-1">
+            <span
+              className="text-[10px] font-bold uppercase tracking-wider"
+              style={{ color: 'var(--md-on-surface-muted)' }}
+            >
+              {t('nav.fleet')} ({nodes.length})
+            </span>
+            {user.role === 'admin' && (
+              <button
+                onClick={() => openGlobal('security')}
+                className="m3-btn-tonal w-6 h-6 inline-flex items-center justify-center"
+                title={t('dash.addNode')}
+              >
+                <Plus className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+
+          <div className="relative">
+            <Search
+              className="w-3.5 h-3.5 absolute left-3.5 top-2.5"
+              style={{ color: 'var(--md-on-surface-muted)' }}
+            />
+            <input
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={t('nav.searchFleet')}
+              className="m3-input w-full pl-9 pr-3 py-1.5 text-xs rounded-full!"
+            />
+          </div>
+
+          <div
+            className="grid grid-cols-3 p-1 rounded-full gap-1"
+            style={{ background: 'var(--md-surface-container)' }}
+          >
+            {(['all', 'online', 'offline'] as const).map((f) => {
+              const active = statusFilter === f;
+              return (
+                <button
+                  key={f}
+                  onClick={() => setStatusFilter(f)}
+                  className="py-1 rounded-full text-[11px] font-semibold cursor-pointer transition-all duration-200"
+                  style={
+                    active
+                      ? {
+                          background: 'var(--md-primary-container)',
+                          color: 'var(--md-on-primary-container)',
+                        }
+                      : { color: 'var(--md-on-surface-variant)' }
+                  }
+                >
+                  {f === 'all'
+                    ? t('common.all')
+                    : f === 'online'
+                      ? t('common.online')
+                      : t('common.offline')}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Scrollable Device List */}
+        <div className="flex-1 overflow-y-auto px-2.5 pb-2 space-y-1">
+          {filteredNodes.length === 0 ? (
+            <div
+              className="px-4 py-6 text-center text-xs"
+              style={{ color: 'var(--md-on-surface-muted)' }}
+            >
+              {t('nav.noNodes')}
+            </div>
+          ) : (
+            filteredNodes.map((n) => {
+              const selected = route.kind === 'node' && route.nodeId === n.id;
+              return (
+                <button
+                  key={n.id}
+                  onClick={() => openNode(n.id, 'overview')}
+                  className="w-full text-left px-3.5 py-2.5 rounded-[18px] cursor-pointer transition-all duration-200"
+                  style={
+                    selected
+                      ? {
+                          background: 'var(--md-primary-container)',
+                          color: 'var(--md-on-primary-container)',
+                        }
+                      : {
+                          background: 'transparent',
+                          color: 'var(--md-on-surface)',
+                        }
+                  }
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span
+                        className={`w-2 h-2 rounded-full shrink-0 ${
+                          n.status === 'online' ? 'animate-pulse' : ''
+                        }`}
+                        style={{
+                          background:
+                            n.status === 'online'
+                              ? 'var(--md-online)'
+                              : 'var(--md-on-surface-muted)',
+                        }}
+                      />
+                      <span className="text-xs font-semibold truncate">{n.hostname}</span>
+                    </div>
+                    {n.telemetry && (
+                      <span className="text-[11px] font-mono font-semibold shrink-0 tabular-nums">
+                        {n.telemetry.cpu_usage_percent.toFixed(0)}%
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 pl-4 flex items-center justify-between text-[11px] font-mono opacity-75">
+                    <span className="truncate">{n.ip_address ?? n.arch}</span>
+                    <span>{n.arch}</span>
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        {/* User Footer */}
+        <div className="p-2.5">
+          <div
+            className="px-3.5 py-2.5 rounded-[18px] flex items-center justify-between"
+            style={{ background: 'var(--md-surface-container)' }}
+          >
+            <div className="min-w-0">
+              <div className="text-xs font-semibold truncate">
+                {user.display_name || user.username}
+              </div>
+              <div
+                className="text-[10px] font-mono uppercase font-semibold"
+                style={{ color: 'var(--md-primary)' }}
+              >
+                {user.role}
+              </div>
+            </div>
+            <button
+              onClick={async () => {
+                await api.logout();
+                refreshAuth();
+              }}
+              className="m3-btn-tonal p-2"
+              title={t('common.signOut')}
+            >
+              <LogOut className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Column */}
+      <div className="flex-1 flex flex-col min-w-0 gap-2.5">
+        {/* Clean, Context-Aware Topbar */}
+        <header
+          className="px-4 py-2 rounded-full border flex items-center justify-between gap-3 shrink-0"
+          style={{
+            background: 'var(--md-surface-card)',
+            borderColor: 'var(--md-outline-variant)',
+            boxShadow: 'var(--md-elev-1)',
+          }}
+        >
+          {/* Left: Context Breadcrumb + Node-Only Subtabs when inspecting a device */}
+          <div className="flex items-center gap-3 min-w-0 overflow-x-auto">
+            {route.kind === 'global' ? (
+              <div className="flex items-center gap-1.5 text-xs font-semibold">
+                <button
+                  onClick={() => openGlobal('dashboard')}
+                  className="opacity-60 hover:opacity-100 cursor-pointer"
+                >
+                  Parallax
+                </button>
+                <ChevronRight className="w-3.5 h-3.5 opacity-40" />
+                <span>{currentGlobalTitle}</span>
+              </div>
+            ) : (
+              <>
+                <div className="flex items-center gap-1.5 text-xs font-semibold shrink-0">
+                  <button
+                    onClick={() => openGlobal('dashboard')}
+                    className="opacity-60 hover:opacity-100 cursor-pointer"
+                  >
+                    {t('nav.fleet')}
+                  </button>
+                  <ChevronRight className="w-3.5 h-3.5 opacity-40" />
+                  <span className="font-mono font-bold truncate max-w-[160px]">
+                    {activeNode?.hostname ?? route.nodeId.slice(0, 8)}
+                  </span>
+                </div>
+
+                <div
+                  className="inline-flex items-center gap-1 p-1 rounded-full shrink-0"
+                  style={{ background: 'var(--md-surface-container)' }}
+                >
+                  {nodeTabs.map((tab) => {
+                    const Icon = tab.icon;
+                    const active = route.tab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        onClick={() => openNode(route.nodeId, tab.id)}
+                        className="px-3 py-1 rounded-full inline-flex items-center gap-1.5 text-xs font-semibold cursor-pointer transition-all duration-200"
+                        style={
+                          active
+                            ? {
+                                background: 'var(--md-primary-container)',
+                                color: 'var(--md-on-primary-container)',
+                              }
+                            : { color: 'var(--md-on-surface-variant)' }
+                        }
+                      >
+                        <Icon className="w-3.5 h-3.5" />
+                        <span>{tab.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+
+          {/* Right: Global Utilities (Quick Jump, Language Switcher, Ambient, Light/Dark) */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={() => setCmdkOpen(true)}
+              className="m3-btn-tonal hidden md:inline-flex items-center gap-2 px-3 py-1.5 text-xs"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span>{t('common.quickJump')}</span>
+              <kbd className="text-[10px] font-mono opacity-70">⌘K</kbd>
+            </button>
+
+            {/* Language Switcher (DE / EN) */}
+            <div
+              className="inline-flex p-0.5 rounded-full"
+              style={{ background: 'var(--md-surface-container)' }}
+            >
+              {(['de', 'en'] as const).map((lang) => (
+                <button
+                  key={lang}
+                  onClick={() => setLocale(lang)}
+                  className="px-2.5 py-1 rounded-full text-[11px] font-mono font-bold uppercase cursor-pointer transition-all duration-200"
+                  style={
+                    locale === lang
+                      ? {
+                          background: 'var(--md-primary-container)',
+                          color: 'var(--md-on-primary-container)',
+                        }
+                      : { color: 'var(--md-on-surface-variant)' }
+                  }
+                >
+                  {lang}
+                </button>
+              ))}
+            </div>
+
+            {/* Ambient Seed Picker */}
+            <div className="relative">
+              <button
+                onClick={() => setThemeMenuOpen((o) => !o)}
+                className="m3-btn-tonal p-2"
+                title={t('common.ambientSeed')}
+              >
+                <Palette className="w-4 h-4" />
+              </button>
+              {themeMenuOpen && (
+                <div
+                  className="absolute right-0 mt-2 w-48 rounded-[22px] border p-2 z-40 space-y-1 m3-pop"
+                  style={{
+                    background: 'var(--md-surface-card)',
+                    borderColor: 'var(--md-outline-variant)',
+                    boxShadow: 'var(--md-elev-2)',
+                  }}
+                >
+                  <div
+                    className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider"
+                    style={{ color: 'var(--md-on-surface-muted)' }}
+                  >
+                    {t('common.ambientSeed')}
+                  </div>
+                  {AMBIENT_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.id}
+                      onClick={() => {
+                        setAmbient(opt.id);
+                        setThemeMenuOpen(false);
+                      }}
+                      className="w-full px-3 py-2 rounded-full text-xs font-medium flex items-center justify-between cursor-pointer transition-colors hover:bg-[var(--md-secondary-container)]"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <span
+                          className="w-3.5 h-3.5 rounded-full"
+                          style={{ backgroundColor: opt.swatch }}
+                        />
+                        {opt.label}
+                      </span>
+                      {ambient === opt.id && (
+                        <span className="text-xs font-bold" style={{ color: 'var(--md-primary)' }}>
+                          ●
+                        </span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <button
+              onClick={() => setTheme((cur) => (cur === 'dark' ? 'light' : 'dark'))}
+              className="m3-btn-tonal p-2"
+              title={theme === 'dark' ? t('common.lightMode') : t('common.darkMode')}
+            >
+              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+          </div>
+        </header>
+
+        {/* Scrollable Workspace */}
+        <main key={viewKey} className="flex-1 overflow-y-auto px-2 py-2 m3-enter">
+          {route.kind === 'global' && route.section === 'dashboard' && (
+            <DashboardView
+              user={user}
+              nodes={nodes}
+              onOpenNode={openNode}
+              onNavigateGlobal={openGlobal}
+            />
+          )}
+
+          {route.kind === 'global' && route.section === 'scripts' && (
+            <ScriptsView nodes={nodes} userRole={user.role} onToast={showToast} />
+          )}
+
+          {route.kind === 'global' && route.section === 'replays' && (
+            <RecordingsView userRole={user.role} onToast={showToast} />
+          )}
+
+          {route.kind === 'global' && route.section === 'users' && (
+            <UsersRolesView
+              currentUserId={user.id}
+              userRole={user.role}
+              onToast={showToast}
+            />
+          )}
+
+          {route.kind === 'global' && route.section === 'security' && (
+            <AdminView
+              userRole={user.role}
+              totpEnabled={Boolean(user.totp_enabled)}
+              publicUrl={auth.public_url || location.origin}
+              nodes={nodes}
+              onAuthRefresh={refreshAuth}
+              onToast={showToast}
+            />
+          )}
+
+          {route.kind === 'node' && route.tab === 'overview' && activeNode && (
+            <div className="max-w-6xl space-y-4">
+              {/* Node Hero Banner */}
+              <div className="m3-expressive-hero p-6 flex flex-wrap items-center justify-between gap-4">
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-3">
+                    <h1 className="text-3xl m3-display">{activeNode.hostname}</h1>
+                    <span
+                      className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full"
+                      style={
+                        activeNode.status === 'online'
+                          ? {
+                              background: 'var(--md-online-container)',
+                              color: 'var(--md-online)',
+                            }
+                          : {
+                              background: 'var(--md-offline-container)',
+                              color: 'var(--md-offline)',
+                            }
+                      }
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${
+                          activeNode.status === 'online' ? 'animate-pulse' : ''
+                        }`}
+                        style={{
+                          background:
+                            activeNode.status === 'online'
+                              ? 'var(--md-online)'
+                              : 'var(--md-offline)',
+                        }}
+                      />
+                      {activeNode.status === 'online' ? t('common.online') : t('common.offline')}
+                    </span>
+                  </div>
+                  <p
+                    className="text-xs font-mono"
+                    style={{ color: 'var(--md-on-surface-variant)' }}
+                  >
+                    {activeNode.os_info} · {activeNode.arch} · {activeNode.ip_address ?? '—'}
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => openNode(activeNode.id, 'terminal')}
+                    disabled={activeNode.status !== 'online' || user.role === 'viewer'}
+                    className="m3-btn-filled px-5 py-2.5 text-xs inline-flex items-center gap-2"
+                  >
+                    <Terminal className="w-4 h-4" />
+                    {t('node.openTerminal')}
+                  </button>
+                  <button
+                    onClick={() => openNode(activeNode.id, 'files')}
+                    disabled={activeNode.status !== 'online' || user.role === 'viewer'}
+                    className="m3-btn-tonal px-4 py-2.5 text-xs inline-flex items-center gap-2"
+                  >
+                    <FolderOpen className="w-4 h-4" />
+                    {t('node.files')}
+                  </button>
+                  <button
+                    onClick={async () => {
+                      const inMaint =
+                        activeNode.maintenance_until &&
+                        new Date(activeNode.maintenance_until) > new Date();
+                      await api.setNodeMaintenance(activeNode.id, inMaint ? 0 : 120);
+                      showToast(
+                        inMaint
+                          ? 'Maintenance mode ended — alerts resumed.'
+                          : 'Alerts muted for 2 hours (Maintenance Mode).'
+                      );
+                    }}
+                    disabled={user.role === 'viewer'}
+                    className="m3-btn-tonal px-3.5 py-2.5 text-xs inline-flex items-center gap-1.5"
+                    title="Toggle 2h alert maintenance window"
+                  >
+                    <BellOff className="w-4 h-4" />
+                    {activeNode.maintenance_until &&
+                    new Date(activeNode.maintenance_until) > new Date()
+                      ? `Muted until ${new Date(activeNode.maintenance_until).toLocaleTimeString()}`
+                      : 'Mute 2h'}
+                  </button>
+                  {user.role === 'admin' && (
+                    <>
+                      <button
+                        onClick={async () => {
+                          if (!confirm(`Revoke node token for '${activeNode.hostname}' and disconnect immediately?`)) return;
+                          await api.revokeNode(activeNode.id);
+                          showToast(`Revoked token for '${activeNode.hostname}'.`);
+                        }}
+                        className="m3-btn-outlined p-2.5"
+                        title="Revoke node token"
+                      >
+                        <ShieldOff className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={removeActiveNode}
+                        className="m3-btn-danger p-2.5"
+                        title={t('common.delete')}
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              {/* Expressive Metric Cards */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
+                <div
+                  className="m3-card m3-card-interactive group p-5 space-y-3 m3-enter"
+                  style={{ animationDelay: '30ms' }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div
+                        className="text-xs font-semibold"
+                        style={{ color: 'var(--md-on-surface-variant)' }}
+                      >
+                        {t('node.cpuLoad')}
+                      </div>
+                      <div className="text-3xl m3-display font-mono mt-1 tabular-nums">
+                        {activeNode.telemetry
+                          ? `${activeNode.telemetry.cpu_usage_percent.toFixed(1)}%`
+                          : '—'}
+                      </div>
+                    </div>
+                    {activeNode.telemetry ? (
+                      <RingGauge percent={activeNode.telemetry.cpu_usage_percent} size={58} />
+                    ) : (
+                      <div
+                        className="w-10 h-10 rounded-2xl flex items-center justify-center"
+                        style={{
+                          background: 'var(--md-primary-container)',
+                          color: 'var(--md-on-primary-container)',
+                        }}
+                      >
+                        <Cpu className="w-4 h-4" />
+                      </div>
+                    )}
+                  </div>
+                  <Sparkline values={cpuSeries} max={100} />
+                </div>
+
+                <div
+                  className="m3-card m3-card-interactive group p-5 space-y-3 m3-enter"
+                  style={{ animationDelay: '80ms' }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div
+                        className="text-xs font-semibold"
+                        style={{ color: 'var(--md-on-surface-variant)' }}
+                      >
+                        {t('node.memory')}
+                      </div>
+                      <div className="text-2xl m3-display font-mono mt-1 tabular-nums">
+                        {activeNode.telemetry
+                          ? formatBytes(activeNode.telemetry.memory_used_bytes)
+                          : '—'}
+                      </div>
+                      <div
+                        className="text-[11px] font-mono"
+                        style={{ color: 'var(--md-on-surface-muted)' }}
+                      >
+                        {activeNode.telemetry
+                          ? `${t('node.of')} ${formatBytes(activeNode.telemetry.memory_total_bytes)}`
+                          : t('common.offline')}
+                      </div>
+                    </div>
+                    {activeNode.telemetry && activeNode.telemetry.memory_total_bytes > 0 ? (
+                      <RingGauge
+                        percent={
+                          (activeNode.telemetry.memory_used_bytes /
+                            activeNode.telemetry.memory_total_bytes) *
+                          100
+                        }
+                        size={58}
+                      />
+                    ) : (
+                      <div
+                        className="w-10 h-10 rounded-2xl flex items-center justify-center"
+                        style={{
+                          background: 'var(--md-secondary-container)',
+                          color: 'var(--md-on-secondary-container)',
+                        }}
+                      >
+                        <MemoryStick className="w-4 h-4" />
+                      </div>
+                    )}
+                  </div>
+                  <Sparkline values={ramSeries} max={100} />
+                </div>
+
+                <div
+                  className="m3-card m3-card-interactive p-5 space-y-2.5 m3-enter"
+                  style={{ animationDelay: '130ms' }}
+                >
+                  <div className="flex items-center justify-between">
+                    <span
+                      className="text-xs font-semibold"
+                      style={{ color: 'var(--md-on-surface-variant)' }}
+                    >
+                      {t('node.storage')}
+                    </span>
+                    <div
+                      className="w-8 h-8 rounded-2xl flex items-center justify-center"
+                      style={{
+                        background: 'var(--md-tertiary-container)',
+                        color: 'var(--md-on-tertiary-container)',
+                      }}
+                    >
+                      <HardDrive className="w-4 h-4" />
+                    </div>
+                  </div>
+                  <div className="text-3xl m3-display font-mono tabular-nums">
+                    {activeNode.telemetry
+                      ? formatBytes(activeNode.telemetry.disk_used_bytes)
+                      : '—'}
+                  </div>
+                  <div
+                    className="text-[11px] font-mono"
+                    style={{ color: 'var(--md-on-surface-muted)' }}
+                  >
+                    {activeNode.telemetry
+                      ? `${t('node.of')} ${formatBytes(activeNode.telemetry.disk_total_bytes)}`
+                      : t('common.offline')}
+                  </div>
+                  {activeNode.telemetry && activeNode.telemetry.disk_total_bytes > 0 && (
+                    <div
+                      className="w-full h-3 rounded-full overflow-hidden mt-3"
+                      style={{ background: 'var(--md-surface-container)' }}
+                    >
+                      <div
+                        className="h-full rounded-full transition-all duration-500 ease-out"
+                        style={{
+                          background: 'var(--md-primary)',
+                          width: `${Math.min(
+                            100,
+                            (activeNode.telemetry.disk_used_bytes /
+                              activeNode.telemetry.disk_total_bytes) *
+                              100
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  )}
+                </div>
+
+                <div
+                  className="m3-card m3-card-interactive p-5 space-y-2.5 m3-enter"
+                  style={{ animationDelay: '180ms' }}
+                >
+                  <div className="flex items-center justify-between">
+                    <span
+                      className="text-xs font-semibold"
+                      style={{ color: 'var(--md-on-surface-variant)' }}
+                    >
+                      {t('node.loadUptime')}
+                    </span>
+                    <div
+                      className="w-8 h-8 rounded-2xl flex items-center justify-center"
+                      style={{
+                        background: 'var(--md-primary-container)',
+                        color: 'var(--md-on-primary-container)',
+                      }}
+                    >
+                      <Activity className="w-4 h-4" />
+                    </div>
+                  </div>
+                  <div className="text-3xl m3-display font-mono tabular-nums">
+                    {activeNode.telemetry ? activeNode.telemetry.load_avg_1m.toFixed(2) : '—'}
+                  </div>
+                  <div
+                    className="text-[11px] font-mono"
+                    style={{ color: 'var(--md-on-surface-muted)' }}
+                  >
+                    {activeNode.telemetry
+                      ? `5m ${activeNode.telemetry.load_avg_5m.toFixed(2)} · up ${formatUptime(activeNode.telemetry.uptime_secs)}`
+                      : t('common.offline')}
+                  </div>
+                  <Sparkline values={loadSeries} max={8} />
+                </div>
+              </div>
+
+              {/* Quick Tunnels & Tags */}
+              <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                <div className="lg:col-span-2 m3-card p-5 space-y-3.5">
+                  <div className="flex items-center gap-2 text-sm font-bold tracking-tight">
+                    <Network className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+                    {t('node.tunnelsTitle')}
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {[
+                      { label: 'SSH :2222 → :22', l: 2222, r: 22 },
+                      { label: 'HTTP :8081 → :80', l: 8081, r: 80 },
+                      { label: 'PostgreSQL :5432 → :5432', l: 5432, r: 5432 },
+                      { label: 'RDP :13389 → :3389', l: 13389, r: 3389 },
+                    ].map((p) => (
+                      <button
+                        key={p.label}
+                        onClick={() => copyTunnel(p.l, p.r)}
+                        className="m3-btn-tonal px-3.5 py-2 text-xs font-mono inline-flex items-center gap-1.5"
+                      >
+                        <Copy className="w-3.5 h-3.5 opacity-70" />
+                        {p.label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <input
+                      value={customLocalPort}
+                      onChange={(e) => setCustomLocalPort(e.target.value)}
+                      placeholder="Local"
+                      className="m3-input w-24 px-3 py-1.5 text-xs font-mono"
+                    />
+                    <span
+                      className="text-xs font-mono"
+                      style={{ color: 'var(--md-on-surface-muted)' }}
+                    >
+                      →
+                    </span>
+                    <input
+                      value={customRemotePort}
+                      onChange={(e) => setCustomRemotePort(e.target.value)}
+                      placeholder="Remote"
+                      className="m3-input w-24 px-3 py-1.5 text-xs font-mono"
+                    />
+                    <button
+                      onClick={() => copyTunnel(customLocalPort, customRemotePort)}
+                      className="m3-btn-outlined px-3.5 py-1.5 text-xs"
+                    >
+                      {t('node.copyCliCmd')}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="m3-card p-5 space-y-3.5">
+                  <div className="flex items-center gap-2 text-sm font-bold tracking-tight">
+                    <Tag className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+                    {t('node.tagsTitle')}
+                  </div>
+                  <input
+                    value={tagDraft}
+                    onChange={(e) => setTagDraft(e.target.value)}
+                    disabled={user.role !== 'admin'}
+                    placeholder="production, eu-central"
+                    className="m3-input w-full px-3.5 py-2 text-xs font-mono disabled:opacity-60"
+                  />
+                  {user.role === 'admin' && (
+                      <button onClick={saveTags} className="m3-btn-filled px-4 py-2 text-xs">
+                        {t('node.saveTags')}
+                      </button>
+                    )}
+
+                    <div
+                      className="pt-3 mt-2 border-t space-y-2"
+                      style={{ borderColor: 'var(--md-outline-variant)' }}
+                    >
+                      <div className="flex items-center gap-2 text-xs font-bold">
+                        <Power className="w-3.5 h-3.5" style={{ color: 'var(--md-primary)' }} />
+                        Wake-on-LAN Relay
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <input
+                          value={wolMac}
+                          onChange={(e) => setWolMac(e.target.value)}
+                          placeholder="AA:BB:CC:DD:EE:FF"
+                          className="m3-input flex-1 px-3 py-1.5 text-xs font-mono"
+                        />
+                        <button
+                          disabled={activeNode.status !== 'online' || !wolMac.trim() || user.role === 'viewer'}
+                          onClick={async () => {
+                            try {
+                              await api.wakeOnLan(activeNode.id, wolMac.trim());
+                              showToast(`Sent WoL magic packet via ${activeNode.hostname}`);
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : 'WoL failed');
+                            }
+                          }}
+                          className="m3-btn-tonal px-3 py-1.5 text-xs"
+                        >
+                          Wake
+                        </button>
+                      </div>
+                    </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {route.kind === 'node' && route.tab === 'terminal' && (
+            <TerminalView node={activeNode} theme={theme} />
+          )}
+
+          {route.kind === 'node' && route.tab === 'files' && (
+            <FilesView node={activeNode} userRole={user.role} onToast={showToast} />
+          )}
+
+          {route.kind === 'node' && route.tab === 'vnc' && (
+            <VncView node={activeNode} onToast={showToast} />
+          )}
+
+          {route.kind === 'node' && route.tab === 'logs' && (
+            <AgentLogsView node={activeNode} onToast={showToast} />
+          )}
+        </main>
+      </div>
+
+      <CommandPalette
+        open={cmdkOpen}
+        onClose={() => setCmdkOpen(false)}
+        nodes={nodes}
+        onSelectNode={(id) => openNode(id, 'overview')}
+        onSwitchGlobal={(s) => openGlobal(s)}
+      />
+
+      {toast && (
+        <div
+          className="fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-full text-xs font-semibold m3-pop"
+          style={{
+            background: 'var(--md-on-surface)',
+            color: 'var(--md-surface)',
+            boxShadow: 'var(--md-elev-2)',
+          }}
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

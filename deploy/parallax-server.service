@@ -1,0 +1,29 @@
+[Unit]
+Description=Parallax Central Control Plane
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=parallax
+Group=parallax
+StateDirectory=parallax
+WorkingDirectory=/var/lib/parallax
+Environment=PARALLAX_BIND=127.0.0.1:8080
+Environment=PARALLAX_DATABASE_URL=sqlite:///var/lib/parallax/parallax.db
+Environment=PARALLAX_RECORDINGS_DIR=/var/lib/parallax/recordings
+Environment=PARALLAX_PUBLIC_URL=https://parallax.example.com
+Environment=PARALLAX_REQUIRE_TLS=true
+ExecStart=/usr/local/bin/parallax-server
+Restart=always
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/parallax
+
+[Install]
+WantedBy=multi-user.target

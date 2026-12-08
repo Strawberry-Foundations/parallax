@@ -1,0 +1,15 @@
+[package]
+name = "parallax-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+parallax-core = { workspace = true, features = ["tungstenite"] }
+reqwest.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true

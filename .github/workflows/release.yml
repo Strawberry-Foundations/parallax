@@ -1,0 +1,104 @@
+name: Release Parallax Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-frontend:
+    name: Build parallax-web SPA
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: parallax-web/pnpm-lock.yaml
+      - name: Install and build Web-UI
+        working-directory: parallax-web
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: parallax-web-dist
+          path: parallax-web/dist
+
+  build-rust:
+    name: Build ${{ matrix.target }}
+    needs: build-frontend
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            packages: "-p parallax-server -p parallax-agent -p parallax-cli"
+            ext: ""
+            install_cmd: "sudo apt-get update && sudo apt-get install -y musl-tools"
+          - target: aarch64-unknown-linux-musl
+            packages: "-p parallax-agent -p parallax-cli"
+            ext: ""
+            install_cmd: "sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu musl-tools"
+            linker_env: "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc"
+          - target: x86_64-pc-windows-gnu
+            packages: "-p parallax-agent -p parallax-cli"
+            ext: ".exe"
+            install_cmd: "sudo apt-get update && sudo apt-get install -y mingw-w64"
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: parallax-web-dist
+          path: parallax-web/dist
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cross-compilation toolchain
+        run: ${{ matrix.install_cmd }}
+      - name: Build release binaries
+        run: |
+          ${{ matrix.linker_env }} cargo build --release --target ${{ matrix.target }} ${{ matrix.packages }}
+      - name: Stage release artifacts
+        run: |
+          mkdir -p release-artifacts
+          for bin in parallax-server parallax-agent parallax-cli; do
+            src="target/${{ matrix.target }}/release/${bin}${{ matrix.ext }}"
+            if [ -f "$src" ]; then
+              cp "$src" "release-artifacts/${bin}-${{ matrix.target }}${{ matrix.ext }}"
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.target }}
+          path: release-artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release & SHA256SUMS
+    needs: build-rust
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: binaries-*
+          merge-multiple: true
+          path: dist-release
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist-release
+        run: sha256sum * > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist-release/*
+          generate_release_notes: true
