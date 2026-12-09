@@ -62,13 +62,134 @@ fn terminate_process_group(pid: Option<u32>) {
 #[cfg(not(unix))]
 fn terminate_process_group(_pid: Option<u32>) {}
 
+fn is_valid_unix_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && !name.starts_with('-')
+}
+
+fn build_pty_command(
+    shell_override: Option<String>,
+    mode: Option<String>,
+    target_user: Option<String>,
+) -> anyhow::Result<CommandBuilder> {
+    let mode_norm = mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("login")
+        .to_ascii_lowercase();
+
+    #[cfg(unix)]
+    {
+        let is_root = unsafe { libc::geteuid() == 0 };
+
+        if mode_norm == "login" {
+            if is_root {
+                let login_bin = if std::path::Path::new("/bin/login").exists() {
+                    "/bin/login"
+                } else if std::path::Path::new("/usr/bin/login").exists() {
+                    "/usr/bin/login"
+                } else {
+                    "login"
+                };
+                let mut cmd = CommandBuilder::new(login_bin);
+                cmd.env("TERM", "xterm-256color");
+                info!(mode = "login", bin = login_bin, "spawning interactive OS login prompt");
+                return Ok(cmd);
+            } else {
+                // Agent is already running as an unprivileged user (not root);
+                // `/bin/login` requires root, so start the unprivileged user's shell.
+                let shell = shell_override.unwrap_or_else(default_shell);
+                let mut cmd = CommandBuilder::new(&shell);
+                cmd.env("TERM", "xterm-256color");
+                info!(
+                    mode = "login-unprivileged-fallback",
+                    shell = %shell,
+                    "agent is non-root; spawning unprivileged user shell"
+                );
+                return Ok(cmd);
+            }
+        }
+
+        if mode_norm == "user" {
+            let username = target_user
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or("");
+            if !is_valid_unix_username(username) {
+                anyhow::bail!(
+                    "terminal_mode is 'user' but no valid terminal_user is configured for this device"
+                );
+            }
+            if is_root {
+                let runuser_bin = if std::path::Path::new("/sbin/runuser").exists() {
+                    Some("/sbin/runuser")
+                } else if std::path::Path::new("/usr/sbin/runuser").exists() {
+                    Some("/usr/sbin/runuser")
+                } else {
+                    None
+                };
+                let mut cmd = if let Some(bin) = runuser_bin {
+                    let mut c = CommandBuilder::new(bin);
+                    c.arg("-l");
+                    c.arg(username);
+                    if let Some(sh) = shell_override.as_deref().filter(|s| !s.trim().is_empty()) {
+                        c.arg("-s");
+                        c.arg(sh);
+                    }
+                    c
+                } else {
+                    let mut c = CommandBuilder::new("su");
+                    c.arg("-");
+                    c.arg(username);
+                    if let Some(sh) = shell_override.as_deref().filter(|s| !s.trim().is_empty()) {
+                        c.arg("-s");
+                        c.arg(sh);
+                    }
+                    c
+                };
+                cmd.env("TERM", "xterm-256color");
+                info!(mode = "user", user = %username, "spawning login shell as non-root user");
+                return Ok(cmd);
+            } else {
+                // Non-root agent: if target matches current user, spawn shell directly, else `su - <user>`
+                let current_user = std::env::var("USER").unwrap_or_default();
+                if current_user == username {
+                    let shell = shell_override.unwrap_or_else(default_shell);
+                    let mut cmd = CommandBuilder::new(&shell);
+                    cmd.env("TERM", "xterm-256color");
+                    return Ok(cmd);
+                }
+                let mut cmd = CommandBuilder::new("su");
+                cmd.arg("-");
+                cmd.arg(username);
+                cmd.env("TERM", "xterm-256color");
+                info!(mode = "user", user = %username, "spawning su prompt for target user");
+                return Ok(cmd);
+            }
+        }
+    }
+
+    // Mode "root" (direct shell) or Windows fallback
+    let shell = shell_override.unwrap_or_else(default_shell);
+    let mut cmd = CommandBuilder::new(&shell);
+    cmd.env("TERM", "xterm-256color");
+    info!(mode = %mode_norm, shell = %shell, "spawning direct PTY shell");
+    Ok(cmd)
+}
+
 pub async fn handle_pty_stream(
     mut stream: yamux::Stream,
     cols: u16,
     rows: u16,
     shell_override: Option<String>,
+    mode: Option<String>,
+    target_user: Option<String>,
 ) {
-    let shell = shell_override.unwrap_or_else(default_shell);
     let cols = cols.max(20);
     let rows = rows.max(5);
 
@@ -83,12 +204,11 @@ pub async fn handle_pty_stream(
             })
             .context("failed to open native PTY")?;
 
-        let mut cmd = CommandBuilder::new(&shell);
-        cmd.env("TERM", "xterm-256color");
+        let cmd = build_pty_command(shell_override, mode, target_user)?;
         let child = pair
             .slave
             .spawn_command(cmd)
-            .with_context(|| format!("failed to spawn shell '{shell}'"))?;
+            .context("failed to spawn PTY command")?;
         drop(pair.slave);
 
         #[cfg(unix)]
@@ -137,7 +257,7 @@ pub async fn handle_pty_stream(
         return;
     }
 
-    info!(shell = %shell, cols, rows, pid = ?child_pid, "PTY session started");
+    info!(cols, rows, pid = ?child_pid, "PTY session started");
 
     let (mut yamux_read, mut yamux_write) = stream.split();
     let (out_tx, mut out_rx) = mpsc::channel::<PtyOutputFrame>(64);

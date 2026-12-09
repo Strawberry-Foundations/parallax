@@ -478,6 +478,12 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN mac_address TEXT")
         .execute(pool)
         .await;
+    let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN terminal_mode TEXT NOT NULL DEFAULT 'login'")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN terminal_user TEXT")
+        .execute(pool)
+        .await;
     let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN host_details TEXT")
         .execute(pool)
         .await;
@@ -1737,6 +1743,8 @@ pub async fn update_node_fields(
     notes: Option<&str>,
     tunnel_presets: Option<&[TunnelPreset]>,
     mac_address: Option<Option<&str>>,
+    terminal_mode: Option<&str>,
+    terminal_user: Option<Option<&str>>,
 ) -> anyhow::Result<bool> {
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM nodes WHERE id = ?1")
         .bind(node_id.to_string())
@@ -1783,8 +1791,34 @@ pub async fn update_node_fields(
             .execute(pool)
             .await?;
     }
+    if let Some(mode) = terminal_mode {
+        sqlx::query("UPDATE nodes SET terminal_mode = ?1 WHERE id = ?2")
+            .bind(mode)
+            .bind(node_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(tuser) = terminal_user {
+        sqlx::query("UPDATE nodes SET terminal_user = ?1 WHERE id = ?2")
+            .bind(tuser)
+            .bind(node_id.to_string())
+            .execute(pool)
+            .await?;
+    }
 
     Ok(true)
+}
+
+pub async fn get_node_terminal_config(
+    pool: &SqlitePool,
+    node_id: Uuid,
+) -> anyhow::Result<(String, Option<String>)> {
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("SELECT terminal_mode, terminal_user FROM nodes WHERE id = ?1")
+            .bind(node_id.to_string())
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.unwrap_or_else(|| ("login".to_string(), None)))
 }
 
 pub async fn delete_node(pool: &SqlitePool, node_id: Uuid) -> anyhow::Result<bool> {
@@ -1836,7 +1870,8 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
     let rows = sqlx::query(
         r#"
         SELECT id, hostname, os_info, arch, ip_address, tags, status, last_seen, maintenance_until,
-               agent_version, group_id, site_id, notes, tunnel_presets, mac_address, host_details
+               agent_version, group_id, site_id, notes, tunnel_presets, mac_address, host_details,
+               terminal_mode, terminal_user
         FROM nodes
         ORDER BY hostname ASC
         "#,
@@ -1876,12 +1911,17 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
             last_seen: row.try_get("last_seen")?,
             maintenance_until: row.try_get("maintenance_until")?,
             agent_version: row.try_get("agent_version").ok().flatten(),
+            available_agent_version: None,
             group_id,
             site_id,
             notes: row.try_get::<String, _>("notes").unwrap_or_default(),
             tunnel_presets,
             mac_address: row.try_get("mac_address").ok().flatten(),
             host_details,
+            terminal_mode: row
+                .try_get::<String, _>("terminal_mode")
+                .unwrap_or_else(|_| "login".to_string()),
+            terminal_user: row.try_get("terminal_user").ok().flatten(),
             telemetry: None,
         });
     }

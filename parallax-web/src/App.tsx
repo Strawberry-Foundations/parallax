@@ -32,6 +32,7 @@ import {
   Search,
   Settings,
   ShieldCheck,
+  Shield,
   ShieldOff,
   Sparkles,
   Tag,
@@ -172,11 +173,14 @@ export default function App() {
   const [tagDraft, setTagDraft] = useState('');
   const [notesDraft, setNotesDraft] = useState('');
   const [wolMac, setWolMac] = useState('');
+  const [termModeDraft, setTermModeDraft] = useState<'login' | 'user' | 'root'>('login');
+  const [termUserDraft, setTermUserDraft] = useState('');
   const [drawerSessions, setDrawerSessions] = useState<DrawerSession[]>([]);
   const [drawerActiveId, setDrawerActiveId] = useState<string | null>(null);
   const [drawerSecondaryId, setDrawerSecondaryId] = useState<string | null>(null);
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
   const [updatingOs, setUpdatingOs] = useState(false);
+  const [updatingAgent, setUpdatingAgent] = useState(false);
 
   function openInDockedDrawer(
     node: NodeSummary,
@@ -388,6 +392,9 @@ export default function App() {
     setTagDraft(activeNode?.tags.join(', ') ?? '');
     setNotesDraft(activeNode?.notes ?? '');
     setWolMac(activeNode?.mac_address ?? '');
+    const m = activeNode?.terminal_mode;
+    setTermModeDraft(m === 'user' || m === 'root' ? m : 'login');
+    setTermUserDraft(activeNode?.terminal_user ?? '');
   }, [activeNode?.id]);
 
   const activeSite = useMemo(
@@ -1395,6 +1402,7 @@ export default function App() {
                     style={{ color: 'var(--md-on-surface-variant)' }}
                   >
                     {activeNode.os_info} · {activeNode.arch} · {activeNode.ip_address ?? '—'}
+                    {activeNode.agent_version ? ` · Agent v${activeNode.agent_version.replace(/^v/i, '')}` : ''}
                   </p>
                 </div>
 
@@ -1483,6 +1491,109 @@ export default function App() {
                   )}
                 </div>
               </div>
+
+              {/* Agent Self-Update Banner */}
+              {(() => {
+                const curVer = (activeNode.agent_version ?? '').trim().replace(/^v/i, '');
+                const hostedVer = (activeNode.available_agent_version ?? '').trim().replace(/^v/i, '');
+                const srvVer = (serverVersion ?? '').trim().replace(/^v/i, '');
+                const targetVer = hostedVer || srvVer;
+                const needsUpdate = Boolean(curVer && targetVer && curVer !== targetVer);
+                const canUpdateAgent =
+                  user.role === 'admin' || Boolean(user.extra_permissions?.includes('updates.manage'));
+                if (!needsUpdate) return null;
+                return (
+                  <div
+                    className="m3-card p-4 flex flex-wrap items-center justify-between gap-3 m3-enter"
+                    style={{
+                      background: 'var(--md-warn-container)',
+                      color: 'var(--md-on-surface)',
+                    }}
+                  >
+                    <div className="flex items-center gap-3 min-w-0">
+                      <div
+                        className="w-10 h-10 rounded-2xl flex items-center justify-center shrink-0"
+                        style={{
+                          background: 'var(--md-surface-card)',
+                          color: 'var(--md-warn)',
+                        }}
+                      >
+                        <Download className="w-5 h-5" />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold">
+                          {locale === 'de'
+                            ? `Agent-Update verfügbar: v${curVer} → v${targetVer}`
+                            : `Agent update available: v${curVer} → v${targetVer}`}
+                        </div>
+                        <div className="text-xs opacity-80">
+                          {hostedVer
+                            ? locale === 'de'
+                              ? `Passendes Binary (${activeNode.arch}) liegt im Release-Store bereit — inkl. SHA-256-Prüfung & automatischem Rollback.`
+                              : `Matching binary (${activeNode.arch}) is ready in the Release Store — with SHA-256 verification & automatic rollback.`
+                            : locale === 'de'
+                              ? `Noch kein Binary für ${activeNode.arch} im lokalen Release-Store. Bitte unter Einstellungen → Agent-Releases synchronisieren oder hochladen.`
+                              : `No binary hosted for ${activeNode.arch} yet. Sync or upload one in Settings → Agent Releases.`}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {hostedVer && canUpdateAgent ? (
+                        <button
+                          disabled={activeNode.status !== 'online' || updatingAgent}
+                          onClick={async () => {
+                            setUpdatingAgent(true);
+                            try {
+                              const res = await api.triggerAgentUpdate([activeNode.id]);
+                              if (res.dispatched.length > 0) {
+                                showToast(
+                                  locale === 'de'
+                                    ? `Agent-Update v${hostedVer} an ${activeNode.hostname} gesendet — Agent startet neu…`
+                                    : `Dispatched agent update v${hostedVer} to ${activeNode.hostname} — restarting…`
+                                );
+                                setTimeout(refreshNodesAndMeta, 6000);
+                              } else {
+                                showToast(
+                                  locale === 'de'
+                                    ? 'Update konnte nicht gesendet werden (Gerät offline?).'
+                                    : 'Could not dispatch update (device offline?).'
+                                );
+                              }
+                            } catch (err) {
+                              showToast(
+                                err instanceof Error ? err.message : 'Agent-Update fehlgeschlagen'
+                              );
+                            } finally {
+                              setUpdatingAgent(false);
+                            }
+                          }}
+                          className="m3-btn-filled px-4 py-2 text-xs inline-flex items-center gap-1.5"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          {updatingAgent
+                            ? locale === 'de'
+                              ? 'Update läuft…'
+                              : 'Updating…'
+                            : locale === 'de'
+                              ? 'Agent jetzt updaten'
+                              : 'Update agent now'}
+                        </button>
+                      ) : !hostedVer && user.role === 'admin' ? (
+                        <button
+                          onClick={() => {
+                            setSettingsTab('releases');
+                            openGlobal('settings');
+                          }}
+                          className="m3-btn-tonal px-4 py-2 text-xs"
+                        >
+                          {locale === 'de' ? 'Zu Agent-Releases' : 'Open Agent Releases'}
+                        </button>
+                      ) : null}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Expressive Metric Cards */}
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
@@ -2073,6 +2184,159 @@ export default function App() {
                     {(user.role === 'admin' || user.extra_permissions?.includes('nodes.manage')) && (
                       <button onClick={saveTags} className="m3-btn-filled px-4 py-2 text-xs">
                         {t('node.saveTags')}
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Terminal Security Mode (Login Prompt / Specific User / Direct Root) */}
+                  <div
+                    className="pt-3 border-t space-y-2.5"
+                    style={{ borderColor: 'var(--md-outline-variant)' }}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-xs font-bold">
+                        <Shield className="w-3.5 h-3.5" style={{ color: 'var(--md-primary)' }} />
+                        {locale === 'de' ? 'Terminal-Sicherheit' : 'Terminal Security'}
+                      </div>
+                      <span
+                        className="text-[10px] font-mono px-2 py-0.5 rounded-full font-semibold"
+                        style={
+                          termModeDraft === 'root'
+                            ? {
+                                background: 'var(--md-offline-container)',
+                                color: 'var(--md-offline)',
+                              }
+                            : {
+                                background: 'var(--md-online-container)',
+                                color: 'var(--md-online)',
+                              }
+                        }
+                      >
+                        {termModeDraft === 'login'
+                          ? 'login:'
+                          : termModeDraft === 'user'
+                            ? `user: ${termUserDraft || '?'}`
+                            : 'root'}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-1.5">
+                      {(
+                        [
+                          {
+                            id: 'login',
+                            de: 'Login-Prompt',
+                            en: 'Login Prompt',
+                          },
+                          {
+                            id: 'user',
+                            de: 'Als Benutzer',
+                            en: 'Specific User',
+                          },
+                          {
+                            id: 'root',
+                            de: 'Direkt (Root)',
+                            en: 'Direct (Root)',
+                          },
+                        ] as const
+                      ).map((opt) => {
+                        const active = termModeDraft === opt.id;
+                        const canEditTerm =
+                          user.role === 'admin' ||
+                          Boolean(user.extra_permissions?.includes('nodes.manage'));
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            disabled={!canEditTerm}
+                            onClick={() => setTermModeDraft(opt.id)}
+                            className="px-2 py-1.5 rounded-xl text-[11px] font-semibold cursor-pointer border transition-all disabled:opacity-60"
+                            style={
+                              active
+                                ? opt.id === 'root'
+                                  ? {
+                                      background: 'var(--md-offline-container)',
+                                      color: 'var(--md-offline)',
+                                      borderColor: 'var(--md-offline)',
+                                    }
+                                  : {
+                                      background: 'var(--md-primary-container)',
+                                      color: 'var(--md-on-primary-container)',
+                                      borderColor: 'var(--md-primary)',
+                                    }
+                                : {
+                                    background: 'var(--md-surface-container)',
+                                    borderColor: 'var(--md-outline-variant)',
+                                  }
+                            }
+                          >
+                            {locale === 'de' ? opt.de : opt.en}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <p
+                      className="text-[11px] leading-snug"
+                      style={{ color: 'var(--md-on-surface-muted)' }}
+                    >
+                      {termModeDraft === 'login'
+                        ? locale === 'de'
+                          ? 'Öffnet ein echtes OS-Login-Fenster (login: / Password:) im Terminal — kein direkter Root-Zugriff.'
+                          : 'Opens a real OS login prompt (login: / Password:) inside the terminal — no direct root shell.'
+                        : termModeDraft === 'user'
+                          ? locale === 'de'
+                            ? 'Öffnet das Terminal direkt als der angegebene lokale Benutzer (ohne Root-Rechte).'
+                            : 'Opens the terminal directly as the specified local non-root user.'
+                          : locale === 'de'
+                            ? 'Achtung: Öffnet direkt eine Shell als Agent-Prozess (meist root).'
+                            : 'Warning: Opens a direct shell as the agent process user (usually root).'}
+                    </p>
+
+                    {termModeDraft === 'user' && (
+                      <input
+                        value={termUserDraft}
+                        onChange={(e) => setTermUserDraft(e.target.value)}
+                        disabled={
+                          user.role !== 'admin' && !user.extra_permissions?.includes('nodes.manage')
+                        }
+                        placeholder={locale === 'de' ? 'Lokaler Benutzername (z. B. julian)' : 'Local username (e.g. ubuntu)'}
+                        className="m3-input w-full px-3 py-1.5 text-xs font-mono disabled:opacity-60"
+                      />
+                    )}
+
+                    {(user.role === 'admin' || user.extra_permissions?.includes('nodes.manage')) && (
+                      <button
+                        onClick={async () => {
+                          if (termModeDraft === 'user' && !termUserDraft.trim()) {
+                            return showToast(
+                              locale === 'de'
+                                ? 'Bitte einen lokalen Benutzernamen angeben.'
+                                : 'Please enter a local username.'
+                            );
+                          }
+                          try {
+                            await api.updateNode(activeNode.id, {
+                              terminal_mode: termModeDraft,
+                              terminal_user:
+                                termModeDraft === 'user' ? termUserDraft.trim() : null,
+                            });
+                            showToast(
+                              locale === 'de'
+                                ? 'Terminal-Sicherheitsmodus gespeichert.'
+                                : 'Terminal security mode saved.'
+                            );
+                            refreshNodesAndMeta();
+                          } catch (err) {
+                            showToast(
+                              err instanceof Error ? err.message : 'Speichern fehlgeschlagen'
+                            );
+                          }
+                        }}
+                        className="m3-btn-tonal px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5"
+                      >
+                        <Save className="w-3.5 h-3.5" />
+                        {locale === 'de' ? 'Modus speichern' : 'Save Mode'}
                       </button>
                     )}
                   </div>

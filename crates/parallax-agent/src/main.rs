@@ -210,8 +210,14 @@ async fn dispatch_inbound_stream(mut stream: yamux::Stream) {
     };
 
     match header {
-        StreamOpenHeader::Pty { cols, rows, shell } => {
-            pty::handle_pty_stream(stream, cols, rows, shell).await;
+        StreamOpenHeader::Pty {
+            cols,
+            rows,
+            shell,
+            mode,
+            user,
+        } => {
+            pty::handle_pty_stream(stream, cols, rows, shell, mode, user).await;
         }
         StreamOpenHeader::Tunnel(req) => {
             tunnel::handle_tunnel_stream(stream, req).await;

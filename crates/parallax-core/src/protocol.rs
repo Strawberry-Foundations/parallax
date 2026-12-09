@@ -20,6 +20,12 @@ pub enum StreamOpenHeader {
         cols: u16,
         rows: u16,
         shell: Option<String>,
+        /// Terminal security mode: `"login"` (OS login prompt), `"user"` (specific user), or `"root"` (direct shell).
+        #[serde(default)]
+        mode: Option<String>,
+        /// Target local username when `mode == Some("user")`.
+        #[serde(default)]
+        user: Option<String>,
     },
     Tunnel(TunnelRequest),
     FileTransfer,
@@ -412,6 +418,8 @@ pub struct NodeSummary {
     #[serde(default)]
     pub agent_version: Option<String>,
     #[serde(default)]
+    pub available_agent_version: Option<String>,
+    #[serde(default)]
     pub group_id: Option<Uuid>,
     #[serde(default)]
     pub site_id: Option<Uuid>,
@@ -423,6 +431,10 @@ pub struct NodeSummary {
     pub mac_address: Option<String>,
     #[serde(default)]
     pub host_details: Option<HostDetails>,
+    #[serde(default)]
+    pub terminal_mode: String,
+    #[serde(default)]
+    pub terminal_user: Option<String>,
     pub telemetry: Option<TelemetryPayload>,
 }
 

@@ -644,6 +644,7 @@ async fn get_nodes(
     match db::list_nodes(&state.db).await {
         Ok(nodes) => {
             let agents = state.agents.read().await;
+            let manifest = releases::load_manifest(&state.releases_dir).await;
             let visible: Vec<_> = nodes
                 .into_iter()
                 .filter(|n| user.can_access_node_full(&n.tags, n.site_id.or(n.group_id)))
@@ -661,6 +662,12 @@ async fn get_nodes(
                     } else {
                         node.status = "offline".to_string();
                         node.telemetry = None;
+                    }
+                    let os_key = releases::infer_os_from_os_info(&node.os_info);
+                    if let Some(key) = releases::artifact_key(os_key, &node.arch) {
+                        if let Some(art) = manifest.artifacts.get(&key) {
+                            node.available_agent_version = Some(art.version.clone());
+                        }
                     }
                     node
                 })
@@ -716,6 +723,10 @@ struct PatchNodeRequest {
     tunnel_presets: Option<Vec<TunnelPreset>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     mac_address: Option<Option<String>>,
+    #[serde(default)]
+    terminal_mode: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    terminal_user: Option<Option<String>>,
 }
 
 async fn patch_node(
@@ -726,8 +737,12 @@ async fn patch_node(
     Json(req): Json<PatchNodeRequest>,
 ) -> Response {
     let effective_site = req.site_id.or(req.group_id);
-    // Tags and site assignment require Admin or `nodes.manage`; notes, tunnel_presets, mac_address allow Operator.
-    let needs_manage = req.tags.is_some() || effective_site.is_some();
+    // Tags, site assignment, and terminal security mode require Admin or `nodes.manage`;
+    // notes, tunnel_presets, mac_address allow Operator.
+    let needs_manage = req.tags.is_some()
+        || effective_site.is_some()
+        || req.terminal_mode.is_some()
+        || req.terminal_user.is_some();
     if needs_manage {
         if let Err(resp) = user.require_permission("nodes.manage") {
             return resp;
@@ -748,6 +763,40 @@ async fn patch_node(
         return resp;
     }
 
+    let term_mode = match req.terminal_mode.as_deref().map(str::trim) {
+        Some("login") => Some("login"),
+        Some("user") => Some("user"),
+        Some("root") => Some("root"),
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("invalid terminal_mode '{other}' (expected login, user, or root)") })),
+            )
+                .into_response();
+        }
+        None => None,
+    };
+
+    let term_user_opt = req
+        .terminal_user
+        .as_ref()
+        .map(|inner| inner.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+
+    if let Some(Some(u)) = term_user_opt {
+        if u.len() > 64
+            || u.starts_with('-')
+            || !u
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "invalid terminal_user format" })),
+            )
+                .into_response();
+        }
+    }
+
     let mac_opt = req
         .mac_address
         .as_ref()
@@ -761,6 +810,8 @@ async fn patch_node(
         req.notes.as_deref(),
         req.tunnel_presets.as_deref(),
         mac_opt,
+        term_mode,
+        term_user_opt,
     )
     .await
     {
@@ -1388,7 +1439,17 @@ async fn handle_terminal_ws(
         }
     };
 
-    let header = StreamOpenHeader::Pty { cols, rows, shell };
+    let (terminal_mode, terminal_user) = db::get_node_terminal_config(&state.db, agent.node_id)
+        .await
+        .unwrap_or_else(|_| ("login".to_string(), None));
+
+    let header = StreamOpenHeader::Pty {
+        cols,
+        rows,
+        shell,
+        mode: Some(terminal_mode),
+        user: terminal_user,
+    };
     if let Err(err) = write_json_frame(&mut pty_stream, &header, MAX_CONTROL_FRAME_BYTES).await {
         let _ = ws
             .send(WsMessage::Text(format!("Failed to send PTY header: {err}\r\n").into()))
@@ -2937,9 +2998,12 @@ async fn wake_on_lan(
 #[derive(Deserialize)]
 struct AgentUpdateRequest {
     node_ids: Vec<Uuid>,
-    download_url: String,
-    sha256: String,
-    target_version: String,
+    #[serde(default)]
+    download_url: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    target_version: Option<String>,
 }
 
 async fn trigger_agent_update(
@@ -2951,31 +3015,88 @@ async fn trigger_agent_update(
     if let Err(resp) = user.require_permission("updates.manage") {
         return resp;
     }
+    let manual_url = req
+        .download_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let manual_sha = req
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let manual_ver = req
+        .target_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let is_manual = manual_url.is_some() && manual_sha.is_some();
+
     let agents = state.agents.read().await.clone();
+    let all_nodes = db::list_nodes(&state.db).await.unwrap_or_default();
     let mut dispatched = Vec::new();
     let mut skipped = Vec::new();
+    let mut missing_binary = Vec::new();
+    let mut last_version = manual_ver.unwrap_or("").to_string();
 
     for node_id in req.node_ids {
         if ensure_node_access(&state, &user, node_id).await.is_err() {
             skipped.push(node_id);
             continue;
         }
-        if let Some(agent) = agents.get(&node_id) {
-            if agent
-                .control_tx
-                .send(ControlMessage::AgentUpdate {
-                    download_url: req.download_url.clone(),
-                    sha256: req.sha256.clone(),
-                    target_version: req.target_version.clone(),
-                })
-                .await
-                .is_ok()
-            {
-                dispatched.push(node_id);
+        let Some(agent) = agents.get(&node_id) else {
+            skipped.push(node_id);
+            continue;
+        };
+
+        let (dl_url, sha256, target_ver) = if is_manual {
+            (
+                manual_url.unwrap().to_string(),
+                manual_sha.unwrap().to_string(),
+                manual_ver.unwrap_or("custom").to_string(),
+            )
+        } else {
+            let Some(node_meta) = all_nodes.iter().find(|n| n.id == node_id) else {
+                skipped.push(node_id);
                 continue;
-            }
+            };
+            let os_key = releases::infer_os_from_os_info(&node_meta.os_info);
+            let Some(arch_key) = releases::normalize_arch(&node_meta.arch) else {
+                missing_binary.push(format!("{} ({}/{})", agent.hostname, os_key, node_meta.arch));
+                skipped.push(node_id);
+                continue;
+            };
+            let Some((art, _)) =
+                releases::resolve_artifact_file(&state.releases_dir, os_key, arch_key).await
+            else {
+                missing_binary.push(format!("{} ({}/{})", agent.hostname, os_key, arch_key));
+                skipped.push(node_id);
+                continue;
+            };
+            let url = format!(
+                "{}/downloads/agent/{}/{}",
+                state.public_url.trim_end_matches('/'),
+                art.os,
+                art.arch
+            );
+            (url, art.sha256, art.version)
+        };
+
+        last_version = target_ver.clone();
+        if agent
+            .control_tx
+            .send(ControlMessage::AgentUpdate {
+                download_url: dl_url,
+                sha256,
+                target_version: target_ver,
+            })
+            .await
+            .is_ok()
+        {
+            dispatched.push(node_id);
+        } else {
+            skipped.push(node_id);
         }
-        skipped.push(node_id);
     }
 
     db::write_audit_log(
@@ -2985,13 +3106,19 @@ async fn trigger_agent_update(
         "agent.update_dispatch",
         &format!("{} nodes", dispatched.len()),
         Some(&peer_addr.ip().to_string()),
-        &format!("v{} url={}", req.target_version, req.download_url),
+        &format!(
+            "v{} mode={}",
+            if last_version.is_empty() { "hosted" } else { &last_version },
+            if is_manual { "manual" } else { "release-store" }
+        ),
     )
     .await;
 
     Json(serde_json::json!({
         "dispatched": dispatched,
         "skipped": skipped,
+        "missing_binary": missing_binary,
+        "target_version": if last_version.is_empty() { None } else { Some(last_version) },
     }))
     .into_response()
 }

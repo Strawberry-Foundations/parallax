@@ -116,6 +116,8 @@ export const api = {
       notes?: string;
       tunnel_presets?: TunnelPreset[];
       mac_address?: string | null;
+      terminal_mode?: 'login' | 'user' | 'root' | string;
+      terminal_user?: string | null;
     }
   ) =>
     request<{ status: string }>(`/api/v1/nodes/${nodeId}`, {
@@ -573,17 +575,22 @@ export const api = {
     ),
   triggerAgentUpdate: (
     nodeIds: string[],
-    downloadUrl: string,
-    sha256: string,
-    targetVersion: string
+    downloadUrl?: string,
+    sha256?: string,
+    targetVersion?: string
   ) =>
-    request<{ dispatched: string[]; skipped: string[] }>('/api/v1/agent/update', {
+    request<{
+      dispatched: string[];
+      skipped: string[];
+      missing_binary?: string[];
+      target_version?: string | null;
+    }>('/api/v1/agent/update', {
       method: 'POST',
       body: JSON.stringify({
         node_ids: nodeIds,
-        download_url: downloadUrl,
-        sha256,
-        target_version: targetVersion,
+        ...(downloadUrl ? { download_url: downloadUrl } : {}),
+        ...(sha256 ? { sha256 } : {}),
+        ...(targetVersion ? { target_version: targetVersion } : {}),
       }),
     }),
 

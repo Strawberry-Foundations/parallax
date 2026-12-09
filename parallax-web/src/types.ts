@@ -163,12 +163,15 @@ export interface NodeSummary {
   last_seen: string | null;
   maintenance_until: string | null;
   agent_version?: string | null;
+  available_agent_version?: string | null;
   group_id?: string | null;
   site_id?: string | null;
   notes?: string;
   tunnel_presets?: TunnelPreset[];
   mac_address?: string | null;
   host_details?: HostDetails | null;
+  terminal_mode?: 'login' | 'user' | 'root' | string;
+  terminal_user?: string | null;
   telemetry: TelemetryPayload | null;
 }
 

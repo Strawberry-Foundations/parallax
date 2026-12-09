@@ -620,6 +620,7 @@ export function SettingsView({
               nodes={nodes}
               serverVersion={serverVersion}
               userRole={userRole}
+              canManage={isAdmin || userPermissions.includes('updates.manage')}
               onToast={onToast}
             />
           </div>
