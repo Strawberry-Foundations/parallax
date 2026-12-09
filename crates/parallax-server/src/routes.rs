@@ -385,7 +385,7 @@ async fn auth_setup(
         }
     };
 
-    let user = match db::create_user(&state.db, username, "Administrator", &password_hash, Role::Admin, &[]).await {
+    let user = match db::create_user(&state.db, username, "Administrator", &password_hash, Role::Admin, &[], None).await {
         Ok(u) => u,
         Err(err) => {
             error!("create_user failed: {err}");
@@ -580,6 +580,7 @@ async fn auth_login(
                 "display_name": login_user.display_name,
                 "role": login_user.role,
                 "allowed_tags": login_user.allowed_tags,
+                "allowed_site_ids": login_user.allowed_site_ids,
             }
         })),
     )
@@ -644,7 +645,7 @@ async fn get_nodes(
             let agents = state.agents.read().await;
             let visible: Vec<_> = nodes
                 .into_iter()
-                .filter(|n| user.can_access_node(&n.tags))
+                .filter(|n| user.can_access_node_full(&n.tags, n.site_id.or(n.group_id)))
                 .filter(|n| query.site_id.is_none() || n.site_id == query.site_id)
                 .map(|mut node| {
                     if let Some(connected) = agents.get(&node.id) {
@@ -1286,21 +1287,24 @@ async fn ensure_node_access(
     user: &AuthUser,
     node_id: Uuid,
 ) -> Result<(), Response> {
-    if user.role == Role::Admin || user.allowed_tags.is_empty() {
+    if user.role == Role::Admin || (user.allowed_tags.is_empty() && user.allowed_site_ids.is_none()) {
         return Ok(());
     }
-    let tags = db::get_node_tags(&state.db, node_id)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    if user.can_access_node(&tags) {
+    let nodes = db::list_nodes(&state.db).await.unwrap_or_default();
+    let Some(node) = nodes.into_iter().find(|n| n.id == node_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node not found" })),
+        )
+            .into_response());
+    };
+    if user.can_access_node_full(&node.tags, node.site_id.or(node.group_id)) {
         Ok(())
     } else {
         Err((
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
-                "error": "node is outside your allowed tag scope"
+                "error": "node is outside your allowed site or tag scope"
             })),
         )
             .into_response())
@@ -1540,7 +1544,25 @@ async fn get_recordings(
         return resp;
     }
     match db::list_terminal_sessions(&state.db, query.site_id).await {
-        Ok(sessions) => Json(sessions).into_response(),
+        Ok(sessions) => {
+            if user.role == Role::Admin
+                || (user.allowed_tags.is_empty() && user.allowed_site_ids.is_none())
+            {
+                return Json(sessions).into_response();
+            }
+            let allowed_node_ids: std::collections::HashSet<Uuid> = db::list_nodes(&state.db)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|n| user.can_access_node_full(&n.tags, n.site_id.or(n.group_id)))
+                .map(|n| n.id)
+                .collect();
+            let filtered: Vec<_> = sessions
+                .into_iter()
+                .filter(|s| allowed_node_ids.contains(&s.node_id))
+                .collect();
+            Json(filtered).into_response()
+        }
         Err(err) => {
             error!("failed to list recordings: {err}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -1911,6 +1933,12 @@ async fn run_bulk_script(
         .clamp(5, 3600);
     let timeout_duration = Duration::from_secs(timeout_secs);
     let queue_offline = req.queue_offline;
+
+    for node_id in &req.node_ids {
+        if let Err(resp) = ensure_node_access(&state, &user, *node_id).await {
+            return resp;
+        }
+    }
 
     let mut handles = Vec::new();
 
@@ -2433,6 +2461,9 @@ struct CreateUserRequest {
     role: Role,
     #[serde(default)]
     allowed_tags: Vec<String>,
+    /// `None` = unrestricted (all sites). `Some([])` = no sites allowed. `Some([id, ...])` = only those sites.
+    #[serde(default)]
+    allowed_site_ids: Option<Vec<Uuid>>,
 }
 
 async fn post_user(
@@ -2455,6 +2486,11 @@ async fn post_user(
     let Ok(pw_hash) = hash_password(&req.password) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
     };
+    let effective_sites = if req.role == Role::Admin {
+        None
+    } else {
+        req.allowed_site_ids.as_deref()
+    };
     match db::create_user(
         &state.db,
         uname,
@@ -2462,6 +2498,7 @@ async fn post_user(
         &pw_hash,
         req.role,
         &req.allowed_tags,
+        effective_sites,
     )
     .await
     {
@@ -2473,7 +2510,12 @@ async fn post_user(
                 "user.create",
                 &created.username,
                 Some(&peer_addr.ip().to_string()),
-                &format!("role={} tags={:?}", created.role.as_str(), created.allowed_tags),
+                &format!(
+                    "role={} tags={:?} sites={:?}",
+                    created.role.as_str(),
+                    created.allowed_tags,
+                    created.allowed_site_ids
+                ),
             )
             .await;
             (StatusCode::CREATED, Json(created)).into_response()
@@ -2492,6 +2534,10 @@ struct PatchUserRequest {
     role: Option<Role>,
     disabled: Option<bool>,
     allowed_tags: Option<Vec<String>>,
+    #[serde(default)]
+    allowed_site_ids: Option<Vec<Uuid>>,
+    #[serde(default)]
+    unrestricted_sites: Option<bool>,
     password: Option<String>,
 }
 
@@ -2541,6 +2587,14 @@ async fn patch_user(
         None
     };
 
+    let site_scope_patch: Option<Option<&[Uuid]>> = if req.unrestricted_sites == Some(true) {
+        Some(None)
+    } else if let Some(ref ids) = req.allowed_site_ids {
+        Some(Some(ids.as_slice()))
+    } else {
+        None
+    };
+
     match db::update_user(
         &state.db,
         target_user_id,
@@ -2548,6 +2602,7 @@ async fn patch_user(
         req.role,
         req.disabled,
         req.allowed_tags.as_deref(),
+        site_scope_patch,
         new_pw_hash.as_deref(),
     )
     .await
@@ -4073,6 +4128,7 @@ async fn patch_own_profile(
         None,
         None,
         None,
+        None,
         new_pw_hash.as_deref(),
     )
     .await
@@ -4238,8 +4294,11 @@ async fn get_sites(user: AuthUser, State(state): State<AppState>) -> Response {
     if let Err(resp) = user.require(Role::Viewer) {
         return resp;
     }
-    let mut sites = match db::list_sites(&state.db).await {
-        Ok(s) => s,
+    let mut sites: Vec<_> = match db::list_sites(&state.db).await {
+        Ok(s) => s
+            .into_iter()
+            .filter(|site| user.can_access_site(Some(site.id)))
+            .collect(),
         Err(err) => {
             error!("list_sites failed: {err}");
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -4254,7 +4313,10 @@ async fn get_sites(user: AuthUser, State(state): State<AppState>) -> Response {
     for site in &mut sites {
         let s_nodes: Vec<_> = nodes
             .iter()
-            .filter(|n| n.site_id == Some(site.id) && user.can_access_node(&n.tags))
+            .filter(|n| {
+                n.site_id == Some(site.id)
+                    && user.can_access_node_full(&n.tags, n.site_id.or(n.group_id))
+            })
             .collect();
         site.total_nodes = s_nodes.len();
         let mut cpu_sum = 0.0f32;
@@ -4825,6 +4887,7 @@ async fn get_network_devices(
     let runtime = state.netdev_states.read().await;
     let out: Vec<NetworkDeviceWithStatus> = devices
         .into_iter()
+        .filter(|d| user.can_access_site(d.site_id.or(d.group_id)))
         .filter(|d| query.site_id.is_none() || d.site_id == query.site_id)
         .map(|device| {
             let rt = runtime.get(&device.id);
@@ -5769,6 +5832,9 @@ async fn get_node_checks(
     Path(node_id): Path<Uuid>,
 ) -> Response {
     if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
         return resp;
     }
     let Ok(nodes) = db::list_nodes(&state.db).await else {

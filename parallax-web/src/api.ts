@@ -507,7 +507,8 @@ export const api = {
     displayName: string,
     password: string,
     role: Role,
-    allowedTags: string[]
+    allowedTags: string[],
+    allowedSiteIds?: string[] | null
   ) =>
     request<UserRecord>('/api/v1/users', {
       method: 'POST',
@@ -517,6 +518,7 @@ export const api = {
         password,
         role,
         allowed_tags: allowedTags,
+        allowed_site_ids: allowedSiteIds === undefined ? null : allowedSiteIds,
       }),
     }),
   updateUser: (
@@ -526,6 +528,8 @@ export const api = {
       role?: Role;
       disabled?: boolean;
       allowed_tags?: string[];
+      allowed_site_ids?: string[];
+      unrestricted_sites?: boolean;
       password?: string;
     }
   ) =>

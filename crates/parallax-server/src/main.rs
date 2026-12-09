@@ -110,6 +110,7 @@ async fn main() -> anyhow::Result<()> {
                 &pw_hash,
                 Role::Admin,
                 &[],
+                None,
             )
             .await?;
             info!(

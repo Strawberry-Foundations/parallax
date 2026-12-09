@@ -48,6 +48,8 @@ pub struct AuthUser {
     pub display_name: String,
     pub role: Role,
     pub allowed_tags: Vec<String>,
+    /// `None` = unrestricted (all sites). `Some(ids)` = restricted to ONLY those site IDs (`Some([])` = no sites).
+    pub allowed_site_ids: Option<Vec<Uuid>>,
     pub totp_enabled: bool,
     pub auth_method: &'static str,
 }
@@ -67,13 +69,33 @@ impl AuthUser {
         }
     }
 
+    /// Checks whether this user is allowed to access a given site (or unassigned node when `site_id` is `None`).
+    /// Admins or users with `allowed_site_ids == None` have unrestricted site access.
+    pub fn can_access_site(&self, site_id: Option<Uuid>) -> bool {
+        if self.role == Role::Admin {
+            return true;
+        }
+        match &self.allowed_site_ids {
+            None => true,
+            Some(allowed) => match site_id {
+                Some(sid) => allowed.contains(&sid),
+                None => false,
+            },
+        }
+    }
+
     /// Checks whether this user is allowed to access a node with the given tags.
-    /// Admins or users with empty `allowed_tags` have fleet-wide access.
+    /// Admins or users with empty `allowed_tags` have fleet-wide tag access.
     pub fn can_access_node(&self, node_tags: &[String]) -> bool {
         if self.role == Role::Admin || self.allowed_tags.is_empty() {
             return true;
         }
         node_tags.iter().any(|t| self.allowed_tags.contains(t))
+    }
+
+    /// Combined site-scope AND tag-scope access check for a node.
+    pub fn can_access_node_full(&self, node_tags: &[String], node_site_id: Option<Uuid>) -> bool {
+        self.can_access_site(node_site_id) && self.can_access_node(node_tags)
     }
 }
 

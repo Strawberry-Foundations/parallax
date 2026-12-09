@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
-import type { Role, RoleDefinition, UserRecord } from '../types';
+import type { Role, RoleDefinition, SiteSummary, UserRecord } from '../types';
 
 interface UsersRolesViewProps {
   currentUserId: string;
@@ -72,29 +72,36 @@ export function UsersRolesView({
   onToast,
 }: UsersRolesViewProps) {
   const { locale, t } = useI18n();
+  const isDe = locale === 'de';
   const [roles, setRoles] = useState<RoleDefinition[]>([]);
   const [users, setUsers] = useState<UserRecord[]>([]);
+  const [sites, setSites] = useState<SiteSummary[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
 
-  // Create form
+  // Create form (non-admin defaults to restricted site scope = no sites allowed until assigned)
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<Role>('operator');
   const [tagsCsv, setTagsCsv] = useState('');
+  const [unrestrictedSites, setUnrestrictedSites] = useState(false);
+  const [selectedSiteIds, setSelectedSiteIds] = useState<string[]>([]);
 
   // Edit modal
   const [editing, setEditing] = useState<UserRecord | null>(null);
   const [editDisplayName, setEditDisplayName] = useState('');
   const [editRole, setEditRole] = useState<Role>('operator');
   const [editTagsCsv, setEditTagsCsv] = useState('');
+  const [editUnrestrictedSites, setEditUnrestrictedSites] = useState(false);
+  const [editSiteIds, setEditSiteIds] = useState<string[]>([]);
   const [editDisabled, setEditDisabled] = useState(false);
   const [editPassword, setEditPassword] = useState('');
 
   async function refresh() {
     try {
-      const r = await api.listRoles();
+      const [r, st] = await Promise.all([api.listRoles(), api.listSites()]);
       setRoles(r);
+      setSites(st);
       if (userRole === 'admin') {
         const u = await api.listUsers();
         setUsers(u);
@@ -114,26 +121,39 @@ export function UsersRolesView({
     setEditDisplayName(u.display_name);
     setEditRole(u.role);
     setEditTagsCsv(u.allowed_tags.join(', '));
+    setEditUnrestrictedSites(u.allowed_site_ids === null || u.allowed_site_ids === undefined);
+    setEditSiteIds(u.allowed_site_ids ?? []);
     setEditDisabled(u.disabled);
     setEditPassword('');
   }
 
+  function toggleSiteId(id: string, list: string[], setter: (v: string[]) => void) {
+    setter(list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
+  }
+
   async function handleCreate() {
     if (username.trim().length < 2 || password.length < 8) {
-      return onToast('Username (>= 2 chars) and password (>= 8 chars) required.');
+      return onToast(
+        isDe
+          ? 'Benutzername (>= 2 Zeichen) und Passwort (>= 8 Zeichen) erforderlich.'
+          : 'Username (>= 2 chars) and password (>= 8 chars) required.'
+      );
     }
     const tags = tagsCsv
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    const siteScope = role === 'admin' || unrestrictedSites ? null : selectedSiteIds;
     try {
-      await api.createUser(username.trim(), displayName.trim(), password, role, tags);
+      await api.createUser(username.trim(), displayName.trim(), password, role, tags, siteScope);
       setUsername('');
       setDisplayName('');
       setPassword('');
       setTagsCsv('');
+      setUnrestrictedSites(false);
+      setSelectedSiteIds([]);
       setCreateOpen(false);
-      onToast('User account created.');
+      onToast(isDe ? 'Benutzerkonto erstellt.' : 'User account created.');
       refresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to create user');
@@ -146,16 +166,19 @@ export function UsersRolesView({
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    const isAllSites = editRole === 'admin' || editUnrestrictedSites;
     try {
       await api.updateUser(editing.id, {
         display_name: editDisplayName.trim(),
         role: editRole,
         disabled: editDisabled,
         allowed_tags: tags,
+        unrestricted_sites: isAllSites,
+        allowed_site_ids: isAllSites ? undefined : editSiteIds,
         password: editPassword.trim() ? editPassword : undefined,
       });
       setEditing(null);
-      onToast(`Updated '${editing.username}'.`);
+      onToast(isDe ? `„${editing.username}“ aktualisiert.` : `Updated '${editing.username}'.`);
       refresh();
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to update user');
@@ -310,6 +333,69 @@ export function UsersRolesView({
               />
             </div>
           </div>
+
+          {/* Site Access Scope */}
+          {role !== 'admin' && (
+            <div
+              className="p-4 rounded-2xl space-y-2.5"
+              style={{ background: 'var(--md-surface-low)' }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold">
+                  {isDe ? 'Standort-Zugriff (Site Scope)' : 'Site Access Scope'}
+                </span>
+                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={unrestrictedSites}
+                    onChange={(e) => setUnrestrictedSites(e.target.checked)}
+                  />
+                  <span>{isDe ? 'Alle Standorte erlauben' : 'Allow all sites'}</span>
+                </label>
+              </div>
+              {!unrestrictedSites && (
+                <div className="space-y-2">
+                  <p className="text-[11px]" style={{ color: 'var(--md-on-surface-muted)' }}>
+                    {selectedSiteIds.length === 0
+                      ? isDe
+                        ? 'Kein Standort ausgewählt — dieser Benutzer sieht keinen deiner Standorte.'
+                        : 'No sites selected — this user cannot access any of your sites.'
+                      : isDe
+                        ? `Zugriff beschränkt auf ${selectedSiteIds.length} ausgewählte(n) Standort(e).`
+                        : `Access restricted to ${selectedSiteIds.length} selected site(s).`}
+                  </p>
+                  <div className="flex flex-wrap gap-1.5">
+                    {sites.map((s) => {
+                      const active = selectedSiteIds.includes(s.id);
+                      return (
+                        <button
+                          key={s.id}
+                          type="button"
+                          onClick={() => toggleSiteId(s.id, selectedSiteIds, setSelectedSiteIds)}
+                          className="px-3 py-1 rounded-full text-xs font-semibold cursor-pointer border transition-all"
+                          style={
+                            active
+                              ? {
+                                  background: 'var(--md-primary-container)',
+                                  color: 'var(--md-on-primary-container)',
+                                  borderColor: 'var(--md-primary)',
+                                }
+                              : {
+                                  background: 'var(--md-surface-container)',
+                                  borderColor: 'var(--md-outline-variant)',
+                                }
+                          }
+                        >
+                          {s.name}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex justify-end">
             <button onClick={handleCreate} className="m3-btn-filled px-5 py-2.5 text-xs">
               {t('users.createBtn')}
@@ -417,22 +503,52 @@ export function UsersRolesView({
                   >
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <Tag className="w-3 h-3" style={{ color: 'var(--md-primary)' }} />
-                      {u.role === 'admin' || u.allowed_tags.length === 0 ? (
-                        <span>{t('users.allNodes')}</span>
+                      {u.role === 'admin' || u.allowed_site_ids === null || u.allowed_site_ids === undefined ? (
+                        <span
+                          className="px-2 py-0.5 rounded-full"
+                          style={{ background: 'var(--md-surface-container)' }}
+                        >
+                          {isDe ? 'Alle Standorte' : 'All sites'}
+                        </span>
+                      ) : u.allowed_site_ids.length === 0 ? (
+                        <span
+                          className="px-2 py-0.5 rounded-full font-bold"
+                          style={{
+                            background: 'var(--md-warn-container)',
+                            color: 'var(--md-warn)',
+                          }}
+                        >
+                          {isDe ? 'Keine Standorte' : 'No sites'}
+                        </span>
                       ) : (
-                        u.allowed_tags.map((tag) => (
-                          <span
-                            key={tag}
-                            className="px-2 py-0.5 rounded-full"
-                            style={{
-                              background: 'var(--md-surface-container)',
-                              color: 'var(--md-on-surface)',
-                            }}
-                          >
-                            {tag}
-                          </span>
-                        ))
+                        u.allowed_site_ids.map((sid) => {
+                          const sname = sites.find((s) => s.id === sid)?.name ?? sid.slice(0, 8);
+                          return (
+                            <span
+                              key={sid}
+                              className="px-2 py-0.5 rounded-full"
+                              style={{
+                                background: 'var(--md-primary-container)',
+                                color: 'var(--md-on-primary-container)',
+                              }}
+                            >
+                              {sname}
+                            </span>
+                          );
+                        })
                       )}
+                      {u.allowed_tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="px-2 py-0.5 rounded-full"
+                          style={{
+                            background: 'var(--md-surface-container)',
+                            color: 'var(--md-on-surface)',
+                          }}
+                        >
+                          #{tag}
+                        </span>
+                      ))}
                     </div>
                     <span>
                       {u.active_sessions}{' '}
@@ -616,6 +732,62 @@ export function UsersRolesView({
                   className="m3-input w-full px-3.5 py-2 text-xs font-mono"
                 />
               </div>
+
+              {editRole !== 'admin' && (
+                <div
+                  className="p-3.5 rounded-2xl space-y-2"
+                  style={{ background: 'var(--md-surface-low)' }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold">
+                      {isDe ? 'Standort-Zugriff' : 'Site Access'}
+                    </span>
+                    <label className="inline-flex items-center gap-1.5 text-[11px] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={editUnrestrictedSites}
+                        onChange={(e) => setEditUnrestrictedSites(e.target.checked)}
+                      />
+                      <span>{isDe ? 'Alle Standorte' : 'All sites'}</span>
+                    </label>
+                  </div>
+                  {!editUnrestrictedSites && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {sites.length === 0 ? (
+                        <span className="text-[11px] opacity-70">
+                          {isDe ? 'Keine Standorte vorhanden' : 'No sites available'}
+                        </span>
+                      ) : (
+                        sites.map((s) => {
+                          const active = editSiteIds.includes(s.id);
+                          return (
+                            <button
+                              key={s.id}
+                              type="button"
+                              onClick={() => toggleSiteId(s.id, editSiteIds, setEditSiteIds)}
+                              className="px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer border"
+                              style={
+                                active
+                                  ? {
+                                      background: 'var(--md-primary-container)',
+                                      color: 'var(--md-on-primary-container)',
+                                      borderColor: 'var(--md-primary)',
+                                    }
+                                  : {
+                                      background: 'var(--md-surface-container)',
+                                      borderColor: 'var(--md-outline-variant)',
+                                    }
+                              }
+                            >
+                              {s.name}
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
 
               <div>
                 <label className="block text-[11px] font-semibold mb-1 pl-1" style={{ color: 'var(--md-on-surface-variant)' }}>
