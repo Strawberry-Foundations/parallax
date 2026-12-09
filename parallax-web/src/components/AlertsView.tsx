@@ -14,6 +14,7 @@ import type { AlertRuleRecord, FiringAlert, Role, ScriptRecord, SiteSummary } fr
 
 interface AlertsViewProps {
   userRole: Role;
+  canManage?: boolean;
   activeSite: SiteSummary | null;
   firingAlerts: FiringAlert[];
   onOpenNode: (nodeId: string) => void;
@@ -22,6 +23,7 @@ interface AlertsViewProps {
 
 export function AlertsView({
   userRole,
+  canManage,
   activeSite,
   firingAlerts,
   onOpenNode,
@@ -29,6 +31,7 @@ export function AlertsView({
 }: AlertsViewProps) {
   const { locale } = useI18n();
   const isDe = locale === 'de';
+  const canEdit = canManage ?? userRole === 'admin';
 
   const [alerts, setAlerts] = useState<AlertRuleRecord[]>([]);
   const [scripts, setScripts] = useState<ScriptRecord[]>([]);
@@ -163,7 +166,7 @@ export function AlertsView({
       )}
 
       {/* Create Alert Rule */}
-      {userRole === 'admin' && (
+      {canEdit && (
         <div className="m3-card p-5 flex flex-wrap items-end gap-3">
           <div>
             <label
@@ -438,7 +441,7 @@ export function AlertsView({
                       )}
                     </td>
                     <td className="px-5 py-3 text-right space-x-2">
-                      {userRole === 'admin' && (
+                      {canEdit && (
                         <>
                           <button
                             onClick={async () => {

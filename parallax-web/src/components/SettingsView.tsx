@@ -48,6 +48,7 @@ interface SettingsViewProps {
   initialTab?: SettingsTab;
   currentUserId: string;
   userRole: Role;
+  userPermissions?: string[];
   serverVersion: string;
   publicUrl: string;
   nodes: NodeSummary[];
@@ -61,6 +62,7 @@ export function SettingsView({
   initialTab = 'releases',
   currentUserId,
   userRole,
+  userPermissions = [],
   serverVersion,
   publicUrl,
   nodes,
@@ -110,6 +112,8 @@ export function SettingsView({
   const [auditLogs, setAuditLogs] = useState<AuditLogRecord[]>([]);
 
   const isAdmin = userRole === 'admin';
+  const canEnroll = isAdmin || userPermissions.includes('enrollment.manage');
+  const canManageAlerts = isAdmin || userPermissions.includes('alerts.manage');
   const onlineNodeIds = nodes.filter((n) => n.status === 'online').map((n) => n.id);
 
   async function refreshSettingsAndReleases() {
@@ -125,11 +129,16 @@ export function SettingsView({
   }
 
   async function refreshEnrollmentAndKeys() {
-    if (!isAdmin) return;
+    if (!canEnroll && !isAdmin) return;
     try {
-      const [tks, keys] = await Promise.all([api.listEnrollmentTokens(), api.listApiKeys()]);
-      setTokens(tks);
-      setApiKeys(keys);
+      if (canEnroll) {
+        const tks = await api.listEnrollmentTokens();
+        setTokens(tks);
+      }
+      if (isAdmin) {
+        const keys = await api.listApiKeys();
+        setApiKeys(keys);
+      }
     } catch {
       // ignore
     }
@@ -149,7 +158,7 @@ export function SettingsView({
     refreshSettingsAndReleases();
     refreshEnrollmentAndKeys();
     refreshSshAndAudit();
-  }, [isAdmin]);
+  }, [isAdmin, canEnroll]);
 
   async function toggleAutoUpdate() {
     if (!isAdmin || !settings) return;
@@ -628,7 +637,7 @@ export function SettingsView({
                 </p>
               </div>
 
-              {isAdmin && (
+              {canEnroll && (
                 <div className="flex flex-wrap items-end gap-2.5">
                   <div className="flex-1 min-w-[180px]">
                     <label
@@ -712,7 +721,7 @@ export function SettingsView({
                             </span>
                           ))}
                         </div>
-                        {isAdmin && (
+                        {canEnroll && (
                           <button
                             onClick={async () => {
                               await api.deleteEnrollmentToken(tk.token);
@@ -862,6 +871,7 @@ export function SettingsView({
         {tab === 'alerts' && (
           <AlertsView
             userRole={userRole}
+            canManage={canManageAlerts}
             firingAlerts={firingAlerts}
             activeSite={activeSite}
             onOpenNode={onOpenNode}

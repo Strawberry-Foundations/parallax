@@ -111,6 +111,7 @@ async fn main() -> anyhow::Result<()> {
                 Role::Admin,
                 &[],
                 None,
+                &[],
             )
             .await?;
             info!(

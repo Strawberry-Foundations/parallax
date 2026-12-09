@@ -7,6 +7,7 @@ export interface AuthUser {
   role: Role;
   allowed_tags?: string[];
   allowed_site_ids?: string[] | null;
+  extra_permissions?: string[];
   totp_enabled?: boolean;
   auth_method?: string;
 }
@@ -386,6 +387,7 @@ export interface UserRecord {
   disabled: boolean;
   allowed_tags: string[];
   allowed_site_ids: string[] | null;
+  extra_permissions: string[];
   created_at: string;
   last_login_at: string | null;
   active_sessions: number;

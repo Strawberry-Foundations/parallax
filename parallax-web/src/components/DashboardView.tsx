@@ -441,7 +441,7 @@ export function DashboardView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {user.role === 'admin' && (
+          {(user.role === 'admin' || user.extra_permissions?.includes('enrollment.manage')) && (
             <button
               onClick={() => (activeSite ? onOpenEnrollModal() : onNavigateGlobal('security'))}
               className="m3-btn-filled px-4 py-2.5 text-xs inline-flex items-center gap-1.5"

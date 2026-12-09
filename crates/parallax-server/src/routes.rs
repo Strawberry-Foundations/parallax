@@ -385,7 +385,7 @@ async fn auth_setup(
         }
     };
 
-    let user = match db::create_user(&state.db, username, "Administrator", &password_hash, Role::Admin, &[], None).await {
+    let user = match db::create_user(&state.db, username, "Administrator", &password_hash, Role::Admin, &[], None, &[]).await {
         Ok(u) => u,
         Err(err) => {
             error!("create_user failed: {err}");
@@ -581,6 +581,7 @@ async fn auth_login(
                 "role": login_user.role,
                 "allowed_tags": login_user.allowed_tags,
                 "allowed_site_ids": login_user.allowed_site_ids,
+                "extra_permissions": login_user.extra_permissions,
             }
         })),
     )
@@ -725,11 +726,20 @@ async fn patch_node(
     Json(req): Json<PatchNodeRequest>,
 ) -> Response {
     let effective_site = req.site_id.or(req.group_id);
-    // Tags and site assignment require Admin; notes, tunnel_presets, mac_address allow Operator.
-    let needs_admin = req.tags.is_some() || effective_site.is_some();
-    if needs_admin {
-        if let Err(resp) = user.require(Role::Admin) {
+    // Tags and site assignment require Admin or `nodes.manage`; notes, tunnel_presets, mac_address allow Operator.
+    let needs_manage = req.tags.is_some() || effective_site.is_some();
+    if needs_manage {
+        if let Err(resp) = user.require_permission("nodes.manage") {
             return resp;
+        }
+        if let Some(target_site) = effective_site {
+            if user.role != Role::Admin && !user.can_access_site(target_site) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "error": "access denied for target site" })),
+                )
+                    .into_response();
+            }
         }
     } else if let Err(resp) = user.require(Role::Operator) {
         return resp;
@@ -781,7 +791,10 @@ async fn delete_node(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Path(node_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("nodes.manage") {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
         return resp;
     }
     match db::delete_node(&state.db, node_id).await {
@@ -1774,7 +1787,7 @@ async fn post_script(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Json(req): Json<CreateScriptRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("scripts.manage") {
         return resp;
     }
     match db::create_script(
@@ -1814,7 +1827,7 @@ async fn patch_script(
     Path(script_id): Path<Uuid>,
     Json(req): Json<CreateScriptRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("scripts.manage") {
         return resp;
     }
     match db::update_script(
@@ -1842,7 +1855,7 @@ async fn remove_script(
     State(state): State<AppState>,
     Path(script_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("scripts.manage") {
         return resp;
     }
     match db::delete_script(&state.db, script_id).await {
@@ -2316,11 +2329,17 @@ async fn upload_node_file(
 // ---------------------------------------------------------------------------
 
 async fn get_enrollment_tokens(user: AuthUser, State(state): State<AppState>) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("enrollment.manage") {
         return resp;
     }
     match db::list_enrollment_tokens(&state.db).await {
-        Ok(tokens) => Json(tokens).into_response(),
+        Ok(tokens) => {
+            let visible: Vec<_> = tokens
+                .into_iter()
+                .filter(|tk| user.role == Role::Admin || user.can_access_site(tk.site_id))
+                .collect();
+            Json(visible).into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -2341,8 +2360,17 @@ async fn post_enrollment_token(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Json(req): Json<CreateEnrollmentTokenRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("enrollment.manage") {
         return resp;
+    }
+    if user.role != Role::Admin && !user.can_access_site(req.site_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "enrollment token site is outside your allowed site scope"
+            })),
+        )
+            .into_response();
     }
     match db::create_enrollment_token(
         &state.db,
@@ -2376,8 +2404,23 @@ async fn remove_enrollment_token(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Path(token): Path<String>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("enrollment.manage") {
         return resp;
+    }
+    if user.role != Role::Admin {
+        let Ok(tokens) = db::list_enrollment_tokens(&state.db).await else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let Some(found) = tokens.into_iter().find(|t| t.token == token) else {
+            return StatusCode::NOT_FOUND.into_response();
+        };
+        if !user.can_access_site(found.site_id) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({ "error": "access denied for this site's enrollment token" })),
+            )
+                .into_response();
+        }
     }
     match db::delete_enrollment_token(&state.db, &token).await {
         Ok(true) => {
@@ -2464,6 +2507,9 @@ struct CreateUserRequest {
     /// `None` = unrestricted (all sites). `Some([])` = no sites allowed. `Some([id, ...])` = only those sites.
     #[serde(default)]
     allowed_site_ids: Option<Vec<Uuid>>,
+    /// Fine-grained delegated permissions (e.g. `enrollment.manage`, `checks.manage`, `scripts.manage`).
+    #[serde(default)]
+    extra_permissions: Vec<String>,
 }
 
 async fn post_user(
@@ -2491,6 +2537,11 @@ async fn post_user(
     } else {
         req.allowed_site_ids.as_deref()
     };
+    let effective_perms: &[String] = if req.role == Role::Admin {
+        &[]
+    } else {
+        &req.extra_permissions
+    };
     match db::create_user(
         &state.db,
         uname,
@@ -2499,6 +2550,7 @@ async fn post_user(
         req.role,
         &req.allowed_tags,
         effective_sites,
+        effective_perms,
     )
     .await
     {
@@ -2511,10 +2563,11 @@ async fn post_user(
                 &created.username,
                 Some(&peer_addr.ip().to_string()),
                 &format!(
-                    "role={} tags={:?} sites={:?}",
+                    "role={} tags={:?} sites={:?} perms={:?}",
                     created.role.as_str(),
                     created.allowed_tags,
-                    created.allowed_site_ids
+                    created.allowed_site_ids,
+                    created.extra_permissions
                 ),
             )
             .await;
@@ -2538,6 +2591,8 @@ struct PatchUserRequest {
     allowed_site_ids: Option<Vec<Uuid>>,
     #[serde(default)]
     unrestricted_sites: Option<bool>,
+    #[serde(default)]
+    extra_permissions: Option<Vec<String>>,
     password: Option<String>,
 }
 
@@ -2603,6 +2658,7 @@ async fn patch_user(
         req.disabled,
         req.allowed_tags.as_deref(),
         site_scope_patch,
+        req.extra_permissions.as_deref(),
         new_pw_hash.as_deref(),
     )
     .await
@@ -2791,7 +2847,10 @@ async fn revoke_node(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Path(node_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("nodes.manage") {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
         return resp;
     }
     match db::revoke_node_token(&state.db, node_id).await {
@@ -2889,7 +2948,7 @@ async fn trigger_agent_update(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Json(req): Json<AgentUpdateRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("updates.manage") {
         return resp;
     }
     let agents = state.agents.read().await.clone();
@@ -2897,6 +2956,10 @@ async fn trigger_agent_update(
     let mut skipped = Vec::new();
 
     for node_id in req.node_ids {
+        if ensure_node_access(&state, &user, node_id).await.is_err() {
+            skipped.push(node_id);
+            continue;
+        }
         if let Some(agent) = agents.get(&node_id) {
             if agent
                 .control_tx
@@ -2984,7 +3047,7 @@ async fn post_alert(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Json(req): Json<CreateAlertRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("alerts.manage") {
         return resp;
     }
     match db::create_alert_rule(
@@ -3022,7 +3085,7 @@ async fn remove_alert(
     State(state): State<AppState>,
     Path(rule_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("alerts.manage") {
         return resp;
     }
     match db::delete_alert_rule(&state.db, rule_id).await {
@@ -3037,7 +3100,7 @@ async fn test_alert(
     State(state): State<AppState>,
     Path(rule_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("alerts.manage") {
         return resp;
     }
     let Ok(Some(rule)) = db::get_alert_rule(&state.db, rule_id).await else {
@@ -4129,6 +4192,7 @@ async fn patch_own_profile(
         None,
         None,
         None,
+        None,
         new_pw_hash.as_deref(),
     )
     .await
@@ -4935,7 +4999,7 @@ async fn post_network_device(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Json(req): Json<CreateNetworkDeviceRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("netdev.manage") {
         return resp;
     }
     if req.name.trim().is_empty() || req.host.trim().is_empty() {
@@ -5011,7 +5075,7 @@ async fn patch_network_device(
     Path(device_id): Path<Uuid>,
     Json(req): Json<PatchNetworkDeviceRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("netdev.manage") {
         return resp;
     }
     match db::update_network_device(
@@ -5043,7 +5107,7 @@ async fn remove_network_device(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Path(device_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("netdev.manage") {
         return resp;
     }
     match db::delete_network_device(&state.db, device_id).await {
@@ -5519,7 +5583,7 @@ async fn post_scheduled_job(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Json(req): Json<CreateScheduledJobRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("scripts.manage") {
         return resp;
     }
     if req.name.trim().is_empty() || req.command.trim().is_empty() {
@@ -5580,7 +5644,7 @@ async fn patch_scheduled_job(
     Path(job_id): Path<Uuid>,
     Json(req): Json<PatchScheduledJobRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("scripts.manage") {
         return resp;
     }
     match db::set_scheduled_job_enabled(&state.db, job_id, req.enabled).await {
@@ -5595,7 +5659,7 @@ async fn remove_scheduled_job(
     State(state): State<AppState>,
     Path(job_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("scripts.manage") {
         return resp;
     }
     match db::delete_scheduled_job(&state.db, job_id).await {
@@ -5629,7 +5693,7 @@ async fn reboot_network_device(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Path(device_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("netdev.manage") {
         return resp;
     }
     let Ok(Some(dev)) = db::get_network_device(&state.db, device_id).await else {
@@ -5729,8 +5793,19 @@ async fn post_check(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Json(req): Json<CreateCheckRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("checks.manage") {
         return resp;
+    }
+    if let Some(nid) = req.node_id {
+        if let Err(resp) = ensure_node_access(&state, &user, nid).await {
+            return resp;
+        }
+    } else if user.role != Role::Admin && !user.can_access_site(req.site_id) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "access denied for target site" })),
+        )
+            .into_response();
     }
     if req.name.trim().is_empty() || (req.target.trim().is_empty() && req.script_id.is_none()) {
         return (
@@ -5789,7 +5864,7 @@ async fn patch_check(
     Path(check_id): Path<Uuid>,
     Json(req): Json<PatchCheckRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("checks.manage") {
         return resp;
     }
     match db::set_check_enabled(&state.db, check_id, req.enabled).await {
@@ -5804,7 +5879,7 @@ async fn remove_check(
     State(state): State<AppState>,
     Path(check_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("checks.manage") {
         return resp;
     }
     match db::delete_check(&state.db, check_id).await {

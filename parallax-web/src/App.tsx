@@ -799,7 +799,7 @@ export default function App() {
             >
               {t('nav.fleet')} ({scopedNodes.length})
             </span>
-            {user.role === 'admin' && (
+            {(user.role === 'admin' || user.extra_permissions?.includes('enrollment.manage')) && (
               <button
                 onClick={() => (activeSite ? setEnrollModalOpen(true) : openGlobal('security'))}
                 className="m3-btn-tonal w-6 h-6 inline-flex items-center justify-center"
@@ -1270,6 +1270,7 @@ export default function App() {
               sites={sites}
               activeSite={activeSite}
               userRole={user.role}
+              userPermissions={user.extra_permissions ?? []}
               onSelectNode={(id) => openNode(id, 'overview')}
               onRefresh={refreshNodesAndMeta}
               onToast={showToast}
@@ -1293,6 +1294,7 @@ export default function App() {
               sites={sites}
               activeSite={activeSite}
               userRole={user.role}
+              userPermissions={user.extra_permissions ?? []}
               initialSelectedIds={bulkScriptPreselect}
               onToast={showToast}
             />
@@ -1338,6 +1340,7 @@ export default function App() {
               initialTab={settingsTab}
               currentUserId={user.id}
               userRole={user.role}
+              userPermissions={user.extra_permissions ?? []}
               serverVersion={serverVersion}
               publicUrl={publicUrl}
               nodes={scopedNodes}
@@ -1443,9 +1446,9 @@ export default function App() {
                       ? `Muted until ${new Date(activeNode.maintenance_until).toLocaleTimeString()}`
                       : 'Mute 2h'}
                   </button>
-                  {user.role === 'admin' && (
+                  {(user.role === 'admin' || user.extra_permissions?.includes('nodes.manage')) && (
                     <>
-                      {activeNode.status === 'online' && (
+                      {activeNode.status === 'online' && user.role === 'admin' && (
                         <button
                           onClick={() => handleNodePower(activeNode, 'reboot')}
                           className="m3-btn-tonal p-2.5"
@@ -2025,7 +2028,9 @@ export default function App() {
                     </div>
                     <select
                       value={activeNode.site_id ?? activeNode.group_id ?? ''}
-                      disabled={user.role !== 'admin'}
+                      disabled={
+                        user.role !== 'admin' && !user.extra_permissions?.includes('nodes.manage')
+                      }
                       onChange={async (e) => {
                         const sid = e.target.value || null;
                         await api.updateNode(activeNode.id, { site_id: sid });
@@ -2055,11 +2060,13 @@ export default function App() {
                     <input
                       value={tagDraft}
                       onChange={(e) => setTagDraft(e.target.value)}
-                      disabled={user.role !== 'admin'}
+                      disabled={
+                        user.role !== 'admin' && !user.extra_permissions?.includes('nodes.manage')
+                      }
                       placeholder="production, eu-central"
                       className="m3-input w-full px-3.5 py-2 text-xs font-mono disabled:opacity-60"
                     />
-                    {user.role === 'admin' && (
+                    {(user.role === 'admin' || user.extra_permissions?.includes('nodes.manage')) && (
                       <button onClick={saveTags} className="m3-btn-filled px-4 py-2 text-xs">
                         {t('node.saveTags')}
                       </button>
@@ -2129,7 +2136,12 @@ export default function App() {
           )}
 
           {route.kind === 'node' && route.tab === 'checks' && activeNode && (
-            <NodeChecksPanel node={activeNode} userRole={user.role} onToast={showToast} />
+            <NodeChecksPanel
+              node={activeNode}
+              userRole={user.role}
+              userPermissions={user.extra_permissions ?? []}
+              onToast={showToast}
+            />
           )}
 
           {route.kind === 'node' && route.tab === 'scripts' && activeNode && (

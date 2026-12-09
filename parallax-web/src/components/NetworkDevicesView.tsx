@@ -36,6 +36,7 @@ interface NetworkDevicesViewProps {
   sites: SiteSummary[];
   activeSite: SiteSummary | null;
   userRole: Role;
+  userPermissions?: string[];
   onSelectNode: (nodeId: string) => void;
   onRefresh: () => void;
   onToast: (msg: string) => void;
@@ -48,10 +49,12 @@ export function NetworkDevicesView({
   sites,
   activeSite,
   userRole,
+  userPermissions = [],
   onSelectNode,
   onRefresh,
   onToast,
 }: NetworkDevicesViewProps) {
+  const canManageNetdev = userRole === 'admin' || userPermissions.includes('netdev.manage');
   const [showAdd, setShowAdd] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
@@ -258,7 +261,7 @@ export function NetworkDevicesView({
           </p>
         </div>
 
-        {userRole === 'admin' && (
+        {canManageNetdev && (
           <div className="flex flex-wrap items-center gap-2">
             {!hasZyxel && (
               <button
@@ -291,7 +294,7 @@ export function NetworkDevicesView({
       </div>
 
       {/* Add Device Form */}
-      {showAdd && userRole === 'admin' && (
+      {showAdd && canManageNetdev && (
         <div className="m3-card p-5 space-y-4 m3-pop">
           <div className="text-sm font-bold flex items-center gap-2">
             <Router className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
@@ -569,7 +572,7 @@ export function NetworkDevicesView({
                         className={`w-3.5 h-3.5 ${busyId === dev.id ? 'animate-spin' : ''}`}
                       />
                     </button>
-                    {isSwitch && userRole === 'admin' && (
+                    {isSwitch && canManageNetdev && (
                       <button
                         onClick={() => handleReboot(dev)}
                         className="m3-btn-tonal p-2"
@@ -578,7 +581,7 @@ export function NetworkDevicesView({
                         <RotateCw className="w-3.5 h-3.5" />
                       </button>
                     )}
-                    {userRole === 'admin' && (
+                    {canManageNetdev && (
                       <>
                         <button
                           onClick={() => startEdit(dev)}
@@ -778,7 +781,7 @@ export function NetworkDevicesView({
                               )}
                             </div>
 
-                            {userRole === 'admin' && (
+                            {canManageNetdev && (
                               <button
                                 disabled={busyId === `${dev.id}-p${p.index}`}
                                 onClick={() => handleTogglePort(dev, p.index, !p.admin_up)}
@@ -961,7 +964,7 @@ export function NetworkDevicesView({
                         {alreadyAdded ? (
                           <span className="text-[10px] opacity-60">Bereits eingebunden</span>
                         ) : (
-                          userRole === 'admin' && (
+                          canManageNetdev && (
                             <button
                               onClick={() => importDiscoveredHost(h)}
                               className="m3-btn-tonal px-2.5 py-1 text-[11px]"

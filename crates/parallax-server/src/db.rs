@@ -27,6 +27,7 @@ pub struct UserRecord {
     pub totp_enabled: bool,
     pub allowed_tags: Vec<String>,
     pub allowed_site_ids: Option<Vec<Uuid>>,
+    pub extra_permissions: Vec<String>,
     pub created_at: String,
     pub last_login_at: Option<String>,
     pub active_sessions: i64,
@@ -310,6 +311,9 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
         .execute(pool)
         .await;
     let _ = sqlx::query("ALTER TABLE users ADD COLUMN allowed_site_ids TEXT")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE users ADD COLUMN extra_permissions TEXT NOT NULL DEFAULT '[]'")
         .execute(pool)
         .await;
     let _ = sqlx::query("ALTER TABLE users ADD COLUMN last_login_at TEXT")
@@ -712,6 +716,7 @@ fn parse_allowed_site_ids(raw: Option<String>) -> Option<Vec<Uuid>> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_user(
     pool: &SqlitePool,
     username: &str,
@@ -720,6 +725,7 @@ pub async fn create_user(
     role: Role,
     allowed_tags: &[String],
     allowed_site_ids: Option<&[Uuid]>,
+    extra_permissions: &[String],
 ) -> anyhow::Result<UserRecord> {
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
@@ -733,11 +739,12 @@ pub async fn create_user(
         let strs: Vec<String> = ids.iter().map(|u| u.to_string()).collect();
         serde_json::to_string(&strs).unwrap_or_else(|_| "[]".to_string())
     });
+    let perms_json = serde_json::to_string(extra_permissions)?;
 
     sqlx::query(
         r#"
-        INSERT INTO users (id, username, display_name, password_hash, role, disabled, allowed_tags, allowed_site_ids, created_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8)
+        INSERT INTO users (id, username, display_name, password_hash, role, disabled, allowed_tags, allowed_site_ids, extra_permissions, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?7, ?8, ?9)
         "#,
     )
     .bind(id.to_string())
@@ -747,6 +754,7 @@ pub async fn create_user(
     .bind(role.as_str())
     .bind(tags_json)
     .bind(&sites_json)
+    .bind(perms_json)
     .bind(&now)
     .execute(pool)
     .await?;
@@ -760,6 +768,7 @@ pub async fn create_user(
         totp_enabled: false,
         allowed_tags: allowed_tags.to_vec(),
         allowed_site_ids: allowed_site_ids.map(|s| s.to_vec()),
+        extra_permissions: extra_permissions.to_vec(),
         created_at: now,
         last_login_at: None,
         active_sessions: 0,
@@ -777,6 +786,7 @@ pub struct LoginUser {
     pub totp_enabled: bool,
     pub allowed_tags: Vec<String>,
     pub allowed_site_ids: Option<Vec<Uuid>>,
+    pub extra_permissions: Vec<String>,
 }
 
 pub async fn get_user_for_login(
@@ -784,7 +794,7 @@ pub async fn get_user_for_login(
     username: &str,
 ) -> anyhow::Result<Option<LoginUser>> {
     let row = sqlx::query(
-        "SELECT id, username, display_name, password_hash, role, disabled, totp_secret, totp_enabled, allowed_tags, allowed_site_ids FROM users WHERE username = ?1",
+        "SELECT id, username, display_name, password_hash, role, disabled, totp_secret, totp_enabled, allowed_tags, allowed_site_ids, extra_permissions FROM users WHERE username = ?1",
     )
     .bind(username)
     .fetch_optional(pool)
@@ -804,6 +814,9 @@ pub async fn get_user_for_login(
     let totp_enabled_int: i64 = row.try_get("totp_enabled")?;
     let tags_json: String = row.try_get("allowed_tags")?;
     let sites_json: Option<String> = row.try_get("allowed_site_ids").ok().flatten();
+    let perms_json: String = row
+        .try_get("extra_permissions")
+        .unwrap_or_else(|_| "[]".to_string());
 
     Ok(Some(LoginUser {
         id: Uuid::parse_str(&id_str)?,
@@ -820,6 +833,7 @@ pub async fn get_user_for_login(
         totp_enabled: totp_enabled_int != 0,
         allowed_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
         allowed_site_ids: parse_allowed_site_ids(sites_json),
+        extra_permissions: serde_json::from_str(&perms_json).unwrap_or_default(),
     }))
 }
 
@@ -879,7 +893,7 @@ pub async fn list_users(pool: &SqlitePool) -> anyhow::Result<Vec<UserRecord>> {
     let rows = sqlx::query(
         r#"
         SELECT
-            u.id, u.username, u.display_name, u.role, u.disabled, u.totp_enabled, u.allowed_tags, u.allowed_site_ids, u.created_at, u.last_login_at,
+            u.id, u.username, u.display_name, u.role, u.disabled, u.totp_enabled, u.allowed_tags, u.allowed_site_ids, u.extra_permissions, u.created_at, u.last_login_at,
             (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?1) AS active_sessions
         FROM users u
         ORDER BY u.created_at ASC
@@ -899,6 +913,9 @@ pub async fn list_users(pool: &SqlitePool) -> anyhow::Result<Vec<UserRecord>> {
         let totp_int: i64 = row.try_get("totp_enabled")?;
         let tags_json: String = row.try_get("allowed_tags")?;
         let sites_json: Option<String> = row.try_get("allowed_site_ids").ok().flatten();
+        let perms_json: String = row
+            .try_get("extra_permissions")
+            .unwrap_or_else(|_| "[]".to_string());
         users.push(UserRecord {
             id: Uuid::parse_str(&id_str)?,
             display_name: if display_name.is_empty() {
@@ -912,6 +929,7 @@ pub async fn list_users(pool: &SqlitePool) -> anyhow::Result<Vec<UserRecord>> {
             totp_enabled: totp_int != 0,
             allowed_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
             allowed_site_ids: parse_allowed_site_ids(sites_json),
+            extra_permissions: serde_json::from_str(&perms_json).unwrap_or_default(),
             created_at: row.try_get("created_at")?,
             last_login_at: row.try_get("last_login_at")?,
             active_sessions: row.try_get("active_sessions")?,
@@ -929,6 +947,7 @@ pub async fn update_user(
     disabled: Option<bool>,
     allowed_tags: Option<&[String]>,
     allowed_site_ids: Option<Option<&[Uuid]>>,
+    extra_permissions: Option<&[String]>,
     new_password_hash: Option<&str>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
@@ -983,6 +1002,14 @@ pub async fn update_user(
         });
         sqlx::query("UPDATE users SET allowed_site_ids = ?1 WHERE id = ?2")
             .bind(sites_json)
+            .bind(user_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+    }
+    if let Some(perms) = extra_permissions {
+        let perms_json = serde_json::to_string(perms)?;
+        sqlx::query("UPDATE users SET extra_permissions = ?1 WHERE id = ?2")
+            .bind(perms_json)
             .bind(user_id.to_string())
             .execute(&mut *tx)
             .await?;
@@ -1067,7 +1094,7 @@ pub async fn authenticate_session(
     let token_hash = hash_token(raw_token);
     let row = sqlx::query(
         r#"
-        SELECT s.expires_at, u.id, u.username, u.display_name, u.role, u.disabled, u.totp_enabled, u.allowed_tags, u.allowed_site_ids
+        SELECT s.expires_at, u.id, u.username, u.display_name, u.role, u.disabled, u.totp_enabled, u.allowed_tags, u.allowed_site_ids, u.extra_permissions
         FROM sessions s
         JOIN users u ON u.id = s.user_id
         WHERE s.token_hash = ?1
@@ -1104,6 +1131,9 @@ pub async fn authenticate_session(
     let totp_int: i64 = row.try_get("totp_enabled")?;
     let tags_json: String = row.try_get("allowed_tags")?;
     let sites_json: Option<String> = row.try_get("allowed_site_ids").ok().flatten();
+    let perms_json: String = row
+        .try_get("extra_permissions")
+        .unwrap_or_else(|_| "[]".to_string());
 
     Ok(Some(AuthUser {
         id: Uuid::parse_str(&id_str)?,
@@ -1116,6 +1146,7 @@ pub async fn authenticate_session(
         role: Role::from_str_lossy(&role_str),
         allowed_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
         allowed_site_ids: parse_allowed_site_ids(sites_json),
+        extra_permissions: serde_json::from_str(&perms_json).unwrap_or_default(),
         totp_enabled: totp_int != 0,
         auth_method: "session",
     }))
@@ -1215,7 +1246,7 @@ pub async fn authenticate_api_key(
     let key_hash = hash_token(raw_key);
     let row = sqlx::query(
         r#"
-        SELECT k.id AS key_id, k.role AS key_role, u.id AS user_id, u.username, u.display_name, u.role AS user_role, u.disabled, u.totp_enabled, u.allowed_tags, u.allowed_site_ids
+        SELECT k.id AS key_id, k.role AS key_role, u.id AS user_id, u.username, u.display_name, u.role AS user_role, u.disabled, u.totp_enabled, u.allowed_tags, u.allowed_site_ids, u.extra_permissions
         FROM api_keys k
         JOIN users u ON u.id = k.user_id
         WHERE k.key_hash = ?1
@@ -1244,6 +1275,9 @@ pub async fn authenticate_api_key(
     let totp_int: i64 = row.try_get("totp_enabled")?;
     let tags_json: String = row.try_get("allowed_tags")?;
     let sites_json: Option<String> = row.try_get("allowed_site_ids").ok().flatten();
+    let perms_json: String = row
+        .try_get("extra_permissions")
+        .unwrap_or_else(|_| "[]".to_string());
 
     let now = Utc::now().to_rfc3339();
     let _ = sqlx::query("UPDATE api_keys SET last_used_at = ?1 WHERE id = ?2")
@@ -1263,6 +1297,7 @@ pub async fn authenticate_api_key(
         role: effective_role,
         allowed_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
         allowed_site_ids: parse_allowed_site_ids(sites_json),
+        extra_permissions: serde_json::from_str(&perms_json).unwrap_or_default(),
         totp_enabled: totp_int != 0,
         auth_method: "api_key",
     }))

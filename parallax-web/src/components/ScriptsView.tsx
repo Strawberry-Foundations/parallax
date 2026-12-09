@@ -36,6 +36,7 @@ interface ScriptsViewProps {
   sites?: SiteSummary[];
   activeSite?: SiteSummary | null;
   userRole: Role;
+  userPermissions?: string[];
   initialSelectedIds?: string[];
   onToast: (msg: string) => void;
 }
@@ -56,11 +57,13 @@ export function ScriptsView({
   sites = [],
   activeSite = null,
   userRole,
+  userPermissions = [],
   initialSelectedIds,
   onToast,
 }: ScriptsViewProps) {
   const { locale, t } = useI18n();
   const isDe = locale === 'de';
+  const canManageScripts = userRole === 'admin' || userPermissions.includes('scripts.manage');
   const [tab, setTab] = useState<ScriptsTab>('library');
 
   // Data
@@ -462,7 +465,7 @@ export function ScriptsView({
                   className="m3-input pl-8 pr-3 py-1.5 text-xs rounded-full!"
                 />
               </div>
-              {userRole === 'admin' && (
+              {canManageScripts && (
                 <button
                   onClick={openNewScript}
                   className="m3-btn-filled px-4 py-2 text-xs inline-flex items-center gap-1.5"
@@ -475,7 +478,7 @@ export function ScriptsView({
           </div>
 
           {/* Create / Edit Script Form */}
-          {editorOpen && userRole === 'admin' && (
+          {editorOpen && canManageScripts && (
             <form onSubmit={saveScript} className="m3-card p-5 space-y-4 m3-enter">
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-bold">
@@ -708,7 +711,7 @@ export function ScriptsView({
                       <span>{isDe ? 'Ausführen' : 'Run'}</span>
                     </button>
                   )}
-                  {userRole === 'admin' && (
+                  {canManageScripts && (
                     <div className="flex items-center gap-1">
                       <button
                         onClick={() => openEditScript(s)}
@@ -745,7 +748,7 @@ export function ScriptsView({
       {/* TAB 2: GEPLANTE TASKS (+ Offline Queue) */}
       {tab === 'tasks' && (
         <div className="space-y-5">
-          {userRole === 'admin' && (
+          {canManageScripts && (
             <form onSubmit={handleCreateJob} className="m3-card p-5 space-y-4">
               <div className="text-sm font-bold">
                 {isDe ? 'Neuen geplanten Task erstellen' : 'Create Scheduled Task'}
@@ -951,7 +954,7 @@ export function ScriptsView({
                   )}
                 </div>
 
-                {userRole === 'admin' && (
+                {canManageScripts && (
                   <div className="flex items-center gap-1.5">
                     <button
                       onClick={async () => {

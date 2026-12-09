@@ -50,6 +50,8 @@ pub struct AuthUser {
     pub allowed_tags: Vec<String>,
     /// `None` = unrestricted (all sites). `Some(ids)` = restricted to ONLY those site IDs (`Some([])` = no sites).
     pub allowed_site_ids: Option<Vec<Uuid>>,
+    /// Fine-grained delegated permissions granted to non-admins (e.g. `enrollment.manage`, `checks.manage`).
+    pub extra_permissions: Vec<String>,
     pub totp_enabled: bool,
     pub auth_method: &'static str,
 }
@@ -63,6 +65,26 @@ impl AuthUser {
                 StatusCode::FORBIDDEN,
                 Json(serde_json::json!({
                     "error": format!("insufficient role: requires '{}'", minimum.as_str())
+                })),
+            )
+                .into_response())
+        }
+    }
+
+    /// Returns `true` for admins or when the user has been explicitly granted `perm`.
+    pub fn has_permission(&self, perm: &str) -> bool {
+        self.role == Role::Admin || self.extra_permissions.iter().any(|p| p == perm)
+    }
+
+    /// Requires either `Role::Admin` or the specific delegated permission scope `perm`.
+    pub fn require_permission(&self, perm: &str) -> Result<(), Response> {
+        if self.has_permission(perm) {
+            Ok(())
+        } else {
+            Err((
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": format!("insufficient permission: requires admin or '{perm}'")
                 })),
             )
                 .into_response())

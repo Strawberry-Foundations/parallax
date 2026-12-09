@@ -25,6 +25,64 @@ interface UsersRolesViewProps {
   onToast: (msg: string) => void;
 }
 
+const DELEGATED_PERMISSIONS: {
+  key: string;
+  labelDe: string;
+  labelEn: string;
+  descDe: string;
+  descEn: string;
+}[] = [
+  {
+    key: 'enrollment.manage',
+    labelDe: 'Enrollment-Keys',
+    labelEn: 'Enrollment Keys',
+    descDe: 'Enrollment-Tokens für freigegebene Standorte erstellen & widerrufen',
+    descEn: 'Create & revoke enrollment tokens for allowed sites',
+  },
+  {
+    key: 'nodes.manage',
+    labelDe: 'Geräte verwalten',
+    labelEn: 'Manage Nodes',
+    descDe: 'Tags bearbeiten, Geräte widerrufen oder entfernen (im eigenen Scope)',
+    descEn: 'Edit tags, revoke tokens, or delete nodes (within allowed scope)',
+  },
+  {
+    key: 'scripts.manage',
+    labelDe: 'Skript-Bibliothek & Tasks',
+    labelEn: 'Script Library & Tasks',
+    descDe: 'Gespeicherte Skripte und geplante Tasks anlegen, bearbeiten & löschen',
+    descEn: 'Create, edit & delete library scripts and scheduled tasks',
+  },
+  {
+    key: 'checks.manage',
+    labelDe: 'Monitoring-Checks',
+    labelEn: 'Monitoring Checks',
+    descDe: 'Service-, Disk-, Port- und Script-Checks verwalten',
+    descEn: 'Create, toggle & delete service, disk, port & script checks',
+  },
+  {
+    key: 'alerts.manage',
+    labelDe: 'Alerts & Webhooks',
+    labelEn: 'Alerts & Webhooks',
+    descDe: 'Alert-Regeln und Webhook-Ziele erstellen, testen & entfernen',
+    descEn: 'Create, test & delete alert rules and webhook targets',
+  },
+  {
+    key: 'netdev.manage',
+    labelDe: 'Netzwerkgeräte',
+    labelEn: 'Network Devices',
+    descDe: 'SNMP-Geräte & Switches hinzufügen, bearbeiten & neu starten',
+    descEn: 'Add, edit, delete & reboot SNMP devices and switches',
+  },
+  {
+    key: 'updates.manage',
+    labelDe: 'Agent-Updates',
+    labelEn: 'Agent Updates',
+    descDe: 'Self-Updates auf freigegebenen Agenten auslösen',
+    descEn: 'Trigger self-updates on allowed online agents',
+  },
+];
+
 const ROLE_COPY_DE: Record<
   Role,
   { title: string; description: string; permissions: string[] }
@@ -86,6 +144,7 @@ export function UsersRolesView({
   const [tagsCsv, setTagsCsv] = useState('');
   const [unrestrictedSites, setUnrestrictedSites] = useState(false);
   const [selectedSiteIds, setSelectedSiteIds] = useState<string[]>([]);
+  const [selectedPermissions, setSelectedPermissions] = useState<string[]>([]);
 
   // Edit modal
   const [editing, setEditing] = useState<UserRecord | null>(null);
@@ -94,6 +153,7 @@ export function UsersRolesView({
   const [editTagsCsv, setEditTagsCsv] = useState('');
   const [editUnrestrictedSites, setEditUnrestrictedSites] = useState(false);
   const [editSiteIds, setEditSiteIds] = useState<string[]>([]);
+  const [editPermissions, setEditPermissions] = useState<string[]>([]);
   const [editDisabled, setEditDisabled] = useState(false);
   const [editPassword, setEditPassword] = useState('');
 
@@ -123,11 +183,12 @@ export function UsersRolesView({
     setEditTagsCsv(u.allowed_tags.join(', '));
     setEditUnrestrictedSites(u.allowed_site_ids === null || u.allowed_site_ids === undefined);
     setEditSiteIds(u.allowed_site_ids ?? []);
+    setEditPermissions(u.extra_permissions ?? []);
     setEditDisabled(u.disabled);
     setEditPassword('');
   }
 
-  function toggleSiteId(id: string, list: string[], setter: (v: string[]) => void) {
+  function toggleItem(id: string, list: string[], setter: (v: string[]) => void) {
     setter(list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
   }
 
@@ -144,14 +205,24 @@ export function UsersRolesView({
       .map((s) => s.trim())
       .filter(Boolean);
     const siteScope = role === 'admin' || unrestrictedSites ? null : selectedSiteIds;
+    const perms = role === 'admin' ? [] : selectedPermissions;
     try {
-      await api.createUser(username.trim(), displayName.trim(), password, role, tags, siteScope);
+      await api.createUser(
+        username.trim(),
+        displayName.trim(),
+        password,
+        role,
+        tags,
+        siteScope,
+        perms
+      );
       setUsername('');
       setDisplayName('');
       setPassword('');
       setTagsCsv('');
       setUnrestrictedSites(false);
       setSelectedSiteIds([]);
+      setSelectedPermissions([]);
       setCreateOpen(false);
       onToast(isDe ? 'Benutzerkonto erstellt.' : 'User account created.');
       refresh();
@@ -175,6 +246,7 @@ export function UsersRolesView({
         allowed_tags: tags,
         unrestricted_sites: isAllSites,
         allowed_site_ids: isAllSites ? undefined : editSiteIds,
+        extra_permissions: editRole === 'admin' ? [] : editPermissions,
         password: editPassword.trim() ? editPassword : undefined,
       });
       setEditing(null);
@@ -371,7 +443,7 @@ export function UsersRolesView({
                         <button
                           key={s.id}
                           type="button"
-                          onClick={() => toggleSiteId(s.id, selectedSiteIds, setSelectedSiteIds)}
+                          onClick={() => toggleItem(s.id, selectedSiteIds, setSelectedSiteIds)}
                           className="px-3 py-1 rounded-full text-xs font-semibold cursor-pointer border transition-all"
                           style={
                             active
@@ -393,6 +465,58 @@ export function UsersRolesView({
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Delegated Permission Scopes */}
+          {role !== 'admin' && (
+            <div
+              className="p-4 rounded-2xl space-y-2.5"
+              style={{ background: 'var(--md-surface-low)' }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold">
+                  {isDe
+                    ? 'Zusätzliche Berechtigungen (Permission Scopes)'
+                    : 'Delegated Permissions (Permission Scopes)'}
+                </span>
+                <span className="text-[11px]" style={{ color: 'var(--md-on-surface-muted)' }}>
+                  {isDe
+                    ? 'Optionale Admin-Rechte ohne volle Admin-Rolle'
+                    : 'Optional admin capabilities without full admin role'}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {DELEGATED_PERMISSIONS.map((perm) => {
+                  const active = selectedPermissions.includes(perm.key);
+                  return (
+                    <button
+                      key={perm.key}
+                      type="button"
+                      title={isDe ? perm.descDe : perm.descEn}
+                      onClick={() =>
+                        toggleItem(perm.key, selectedPermissions, setSelectedPermissions)
+                      }
+                      className="px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer border transition-all inline-flex items-center gap-1.5"
+                      style={
+                        active
+                          ? {
+                              background: 'var(--md-tertiary-container)',
+                              color: 'var(--md-on-tertiary-container)',
+                              borderColor: 'var(--md-tertiary)',
+                            }
+                          : {
+                              background: 'var(--md-surface-container)',
+                              borderColor: 'var(--md-outline-variant)',
+                            }
+                      }
+                    >
+                      {active && <Check className="w-3 h-3" />}
+                      <span>{isDe ? perm.labelDe : perm.labelEn}</span>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -549,6 +673,22 @@ export function UsersRolesView({
                           #{tag}
                         </span>
                       ))}
+                      {(u.extra_permissions ?? []).map((permKey) => {
+                        const meta = DELEGATED_PERMISSIONS.find((p) => p.key === permKey);
+                        return (
+                          <span
+                            key={permKey}
+                            className="px-2 py-0.5 rounded-full font-semibold"
+                            style={{
+                              background: 'var(--md-tertiary-container)',
+                              color: 'var(--md-on-tertiary-container)',
+                            }}
+                            title={meta ? (isDe ? meta.descDe : meta.descEn) : permKey}
+                          >
+                            +{meta ? (isDe ? meta.labelDe : meta.labelEn) : permKey}
+                          </span>
+                        );
+                      })}
                     </div>
                     <span>
                       {u.active_sessions}{' '}
@@ -675,7 +815,7 @@ export function UsersRolesView({
           onClick={() => setEditing(null)}
         >
           <div
-            className="w-full max-w-md m3-card p-6 space-y-4 m3-pop"
+            className="w-full max-w-lg max-h-[90vh] overflow-y-auto m3-card p-6 space-y-4 m3-pop"
             style={{ boxShadow: 'var(--md-elev-2)' }}
             onClick={(e) => e.stopPropagation()}
           >
@@ -764,7 +904,7 @@ export function UsersRolesView({
                             <button
                               key={s.id}
                               type="button"
-                              onClick={() => toggleSiteId(s.id, editSiteIds, setEditSiteIds)}
+                              onClick={() => toggleItem(s.id, editSiteIds, setEditSiteIds)}
                               className="px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer border"
                               style={
                                 active
@@ -786,6 +926,54 @@ export function UsersRolesView({
                       )}
                     </div>
                   )}
+                </div>
+              )}
+
+              {editRole !== 'admin' && (
+                <div
+                  className="p-3.5 rounded-2xl space-y-2"
+                  style={{ background: 'var(--md-surface-low)' }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-bold">
+                      {isDe ? 'Zusätzliche Berechtigungen' : 'Delegated Permissions'}
+                    </span>
+                    <span className="text-[10px]" style={{ color: 'var(--md-on-surface-muted)' }}>
+                      {editPermissions.length}{' '}
+                      {isDe ? 'aktiv' : 'active'}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {DELEGATED_PERMISSIONS.map((perm) => {
+                      const active = editPermissions.includes(perm.key);
+                      return (
+                        <button
+                          key={perm.key}
+                          type="button"
+                          title={isDe ? perm.descDe : perm.descEn}
+                          onClick={() =>
+                            toggleItem(perm.key, editPermissions, setEditPermissions)
+                          }
+                          className="px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer border inline-flex items-center gap-1"
+                          style={
+                            active
+                              ? {
+                                  background: 'var(--md-tertiary-container)',
+                                  color: 'var(--md-on-tertiary-container)',
+                                  borderColor: 'var(--md-tertiary)',
+                                }
+                              : {
+                                  background: 'var(--md-surface-container)',
+                                  borderColor: 'var(--md-outline-variant)',
+                                }
+                          }
+                        >
+                          {active && <Check className="w-3 h-3" />}
+                          <span>{isDe ? perm.labelDe : perm.labelEn}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
               )}
 

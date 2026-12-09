@@ -23,6 +23,7 @@ import type { NodeCheckWithStatus, NodeSummary, Role, ScriptRecord } from '../ty
 interface NodeChecksPanelProps {
   node: NodeSummary;
   userRole: Role;
+  userPermissions?: string[];
   onToast: (msg: string) => void;
 }
 
@@ -129,9 +130,15 @@ export function NodeChecksSummaryCard({
 }
 
 /** Full-page Checks Tab for a specific device */
-export function NodeChecksPanel({ node, userRole, onToast }: NodeChecksPanelProps) {
+export function NodeChecksPanel({
+  node,
+  userRole,
+  userPermissions = [],
+  onToast,
+}: NodeChecksPanelProps) {
   const { locale, t } = useI18n();
   const isDe = locale === 'de';
+  const canManageChecks = userRole === 'admin' || userPermissions.includes('checks.manage');
 
   const [checks, setChecks] = useState<NodeCheckWithStatus[]>([]);
   const [scripts, setScripts] = useState<ScriptRecord[]>([]);
@@ -290,7 +297,7 @@ export function NodeChecksPanel({ node, userRole, onToast }: NodeChecksPanelProp
           >
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
           </button>
-          {userRole === 'admin' && (
+          {canManageChecks && (
             <button
               onClick={() => setCreateOpen(true)}
               className="m3-btn-filled px-4 py-2 text-xs inline-flex items-center gap-1.5"
@@ -401,7 +408,7 @@ export function NodeChecksPanel({ node, userRole, onToast }: NodeChecksPanelProp
                       <span>{isDe ? 'Jetzt prüfen' : 'Run now'}</span>
                     </button>
                   )}
-                  {userRole === 'admin' && (
+                  {canManageChecks && (
                     <button
                       onClick={async () => {
                         await api.deleteCheck(chk.id);
@@ -430,7 +437,7 @@ export function NodeChecksPanel({ node, userRole, onToast }: NodeChecksPanelProp
       )}
 
       {/* + Check erstellen Modal */}
-      {createOpen && userRole === 'admin' && (
+      {createOpen && canManageChecks && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ background: 'rgba(10, 10, 18, 0.5)', backdropFilter: 'blur(6px)' }}
