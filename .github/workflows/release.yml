@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release-Tag (z. B. v0.1.0)"
+        required: true
+        default: "v0.1.0"
 
 permissions:
   contents: write
@@ -44,16 +49,18 @@ jobs:
           - target: x86_64-unknown-linux-musl
             packages: "-p parallax-server -p parallax-agent -p parallax-cli"
             ext: ""
-            install_cmd: "sudo apt-get update && sudo apt-get install -y musl-tools"
+            install_cmd: "pipx install cargo-zigbuild && pipx install ziglang"
+            use_zigbuild: "true"
           - target: aarch64-unknown-linux-musl
             packages: "-p parallax-agent -p parallax-cli"
             ext: ""
-            install_cmd: "sudo apt-get update && sudo apt-get install -y gcc-aarch64-linux-gnu musl-tools"
-            linker_env: "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc"
+            install_cmd: "pipx install cargo-zigbuild && pipx install ziglang"
+            use_zigbuild: "true"
           - target: x86_64-pc-windows-gnu
             packages: "-p parallax-agent -p parallax-cli"
             ext: ".exe"
             install_cmd: "sudo apt-get update && sudo apt-get install -y mingw-w64"
+            use_zigbuild: "false"
 
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +76,11 @@ jobs:
         run: ${{ matrix.install_cmd }}
       - name: Build release binaries
         run: |
-          ${{ matrix.linker_env }} cargo build --release --target ${{ matrix.target }} ${{ matrix.packages }}
+          if [ "${{ matrix.use_zigbuild }}" = "true" ]; then
+            cargo zigbuild --release --target ${{ matrix.target }} ${{ matrix.packages }}
+          else
+            cargo build --release --target ${{ matrix.target }} ${{ matrix.packages }}
+          fi
       - name: Stage release artifacts
         run: |
           mkdir -p release-artifacts
@@ -88,7 +99,7 @@ jobs:
     name: Publish GitHub Release & SHA256SUMS
     needs: build-rust
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -100,13 +111,14 @@ jobs:
         run: sha256sum * > SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
           files: dist-release/*
           generate_release_notes: true
       - name: Push agent binaries to Parallax Server (optional)
         env:
           PARALLAX_SERVER_URL: ${{ secrets.PARALLAX_SERVER_URL }}
           PARALLAX_DEPLOY_TOKEN: ${{ secrets.PARALLAX_DEPLOY_TOKEN }}
-          RELEASE_VERSION: ${{ github.ref_name }}
+          RELEASE_VERSION: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           if [ -z "$PARALLAX_SERVER_URL" ] || [ -z "$PARALLAX_DEPLOY_TOKEN" ]; then
             echo "PARALLAX_SERVER_URL or PARALLAX_DEPLOY_TOKEN not set; skipping server upload."
