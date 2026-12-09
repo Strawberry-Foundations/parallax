@@ -46,6 +46,8 @@ import { renderSiteIcon } from './WorkspaceSwitcher';
 export type DashboardNodeTab =
   | 'overview'
   | 'terminal'
+  | 'checks'
+  | 'scripts'
   | 'processes'
   | 'containers'
   | 'files'

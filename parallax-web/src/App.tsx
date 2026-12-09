@@ -31,6 +31,7 @@ import {
   ScrollText,
   Search,
   Settings,
+  ShieldCheck,
   ShieldOff,
   Sparkles,
   Tag,
@@ -53,7 +54,8 @@ import {
 import { DockedDrawer, type DrawerSession } from './components/DockedDrawer';
 import { FilesView } from './components/FilesView';
 import { NetworkDevicesView } from './components/NetworkDevicesView';
-import { NodeChecksPanel } from './components/NodeChecksPanel';
+import { NodeChecksPanel, NodeChecksSummaryCard } from './components/NodeChecksPanel';
+import { NodeScriptsView } from './components/NodeScriptsView';
 import { ProcessServiceView } from './components/ProcessServiceView';
 import { ProfileView } from './components/ProfileView';
 import { RecordingsView } from './components/RecordingsView';
@@ -684,6 +686,8 @@ export default function App() {
   const nodeTabs: { id: NodeTab; label: string; icon: typeof Activity }[] = [
     { id: 'overview', label: t('nav.nodeOverview'), icon: Activity },
     { id: 'terminal', label: t('nav.nodeTerminal'), icon: Terminal },
+    { id: 'checks', label: t('nav.nodeChecks'), icon: ShieldCheck },
+    { id: 'scripts', label: t('nav.nodeScripts'), icon: Wrench },
     { id: 'processes', label: t('nav.nodeProcesses'), icon: Cog },
     { id: 'containers', label: locale === 'de' ? 'Container' : 'Containers', icon: Box },
     { id: 'files', label: t('nav.nodeFiles'), icon: FolderOpen },
@@ -1392,10 +1396,22 @@ export default function App() {
                     onClick={() => openInDockedDrawer(activeNode, 'terminal')}
                     disabled={activeNode.status !== 'online' || user.role === 'viewer'}
                     className="m3-btn-filled px-5 py-2.5 text-xs inline-flex items-center gap-2"
-                    title="Terminal im globalen Bottom-Drawer öffnen"
+                    title={
+                      locale === 'de'
+                        ? 'Terminal im globalen Bottom-Drawer öffnen'
+                        : 'Open terminal in bottom drawer'
+                    }
                   >
                     <Terminal className="w-4 h-4" />
                     {t('node.openTerminal')}
+                  </button>
+                  <button
+                    onClick={() => openNode(activeNode.id, 'scripts')}
+                    disabled={user.role === 'viewer'}
+                    className="m3-btn-tonal px-4 py-2.5 text-xs inline-flex items-center gap-2"
+                  >
+                    <Wrench className="w-4 h-4" />
+                    {locale === 'de' ? 'Skript ausführen' : 'Run Script'}
                   </button>
                   <button
                     onClick={() => openNode(activeNode.id, 'files')}
@@ -2100,13 +2116,24 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Tactical RMM Discrete Monitoring Checks */}
-              <NodeChecksPanel node={activeNode} userRole={user.role} onToast={showToast} />
+              {/* Compact Check Status Card on Device Overview */}
+              <NodeChecksSummaryCard
+                node={activeNode}
+                onOpenChecksTab={() => openNode(activeNode.id, 'checks')}
+              />
             </div>
           )}
 
           {route.kind === 'node' && route.tab === 'terminal' && (
             <TerminalView node={activeNode} theme={theme} history={history} />
+          )}
+
+          {route.kind === 'node' && route.tab === 'checks' && activeNode && (
+            <NodeChecksPanel node={activeNode} userRole={user.role} onToast={showToast} />
+          )}
+
+          {route.kind === 'node' && route.tab === 'scripts' && activeNode && (
+            <NodeScriptsView node={activeNode} userRole={user.role} onToast={showToast} />
           )}
 
           {route.kind === 'node' && route.tab === 'processes' && (

@@ -641,6 +641,11 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
             script_id TEXT,
             target_tags TEXT NOT NULL DEFAULT '[]',
             target_node_ids TEXT NOT NULL DEFAULT '[]',
+            site_id TEXT,
+            run_if_offline INTEGER NOT NULL DEFAULT 1,
+            schedule_kind TEXT NOT NULL DEFAULT 'cron',
+            shell TEXT NOT NULL DEFAULT 'bash',
+            timeout_secs INTEGER NOT NULL DEFAULT 120,
             enabled INTEGER NOT NULL DEFAULT 1,
             last_run_at TEXT,
             last_status TEXT,
@@ -650,6 +655,22 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     )
     .execute(pool)
     .await?;
+
+    let _ = sqlx::query("ALTER TABLE scheduled_jobs ADD COLUMN site_id TEXT")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scheduled_jobs ADD COLUMN run_if_offline INTEGER NOT NULL DEFAULT 1")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scheduled_jobs ADD COLUMN schedule_kind TEXT NOT NULL DEFAULT 'cron'")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scheduled_jobs ADD COLUMN shell TEXT NOT NULL DEFAULT 'bash'")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scheduled_jobs ADD COLUMN timeout_secs INTEGER NOT NULL DEFAULT 120")
+        .execute(pool)
+        .await;
 
     Ok(())
 }
