@@ -34,10 +34,17 @@ const DELEGATED_PERMISSIONS: {
 }[] = [
   {
     key: 'enrollment.manage',
-    labelDe: 'Enrollment-Keys',
-    labelEn: 'Enrollment Keys',
-    descDe: 'Enrollment-Tokens für freigegebene Standorte erstellen & widerrufen',
-    descEn: 'Create & revoke enrollment tokens for allowed sites',
+    labelDe: 'Enrollment-Keys & Geräte hinzufügen',
+    labelEn: 'Enrollment Keys & Add Devices',
+    descDe: 'Enrollment-Tokens für freigegebene Standorte erstellen, Geräte anbinden & Tokens widerrufen',
+    descEn: 'Create enrollment tokens for allowed sites, onboard devices & revoke tokens',
+  },
+  {
+    key: 'sites.manage',
+    labelDe: 'Standorte erstellen & verwalten',
+    labelEn: 'Create & Manage Sites',
+    descDe: 'Neue eigene Standorte anlegen sowie freigegebene Standorte bearbeiten oder löschen',
+    descEn: 'Create new sites (auto-assigned to this user) and edit or delete allowed sites',
   },
   {
     key: 'nodes.manage',

@@ -9,6 +9,7 @@ interface SiteSettingsViewProps {
   site: SiteSummary;
   siteNodes: NodeSummary[];
   userRole: Role;
+  userPermissions?: string[];
   onSaved: () => void;
   onDeleted: () => void;
   onToast: (msg: string) => void;
@@ -18,12 +19,14 @@ export function SiteSettingsView({
   site,
   siteNodes,
   userRole,
+  userPermissions = [],
   onSaved,
   onDeleted,
   onToast,
 }: SiteSettingsViewProps) {
   const { locale } = useI18n();
   const isDe = locale === 'de';
+  const canManageSites = userRole === 'admin' || userPermissions.includes('sites.manage');
 
   const [name, setName] = useState(site.name);
   const [slug, setSlug] = useState(site.slug);
@@ -85,7 +88,7 @@ export function SiteSettingsView({
             /sites/{site.slug}/overview
           </p>
         </div>
-        {userRole === 'admin' && (
+        {canManageSites && (
           <button
             onClick={handleSave}
             disabled={saving}
@@ -115,7 +118,7 @@ export function SiteSettingsView({
             <input
               value={name}
               onChange={(e) => setName(e.target.value)}
-              disabled={userRole !== 'admin'}
+              disabled={!canManageSites}
               className="m3-input w-full px-3.5 py-2 text-xs disabled:opacity-60"
             />
           </div>
@@ -129,7 +132,7 @@ export function SiteSettingsView({
             <input
               value={slug}
               onChange={(e) => setSlug(e.target.value)}
-              disabled={userRole !== 'admin'}
+              disabled={!canManageSites}
               className="m3-input w-full px-3.5 py-2 text-xs font-mono disabled:opacity-60"
             />
           </div>
@@ -147,7 +150,7 @@ export function SiteSettingsView({
           <input
             value={clientInfo}
             onChange={(e) => setClientInfo(e.target.value)}
-            disabled={userRole !== 'admin'}
+            disabled={!canManageSites}
             placeholder={
               isDe
                 ? 'z. B. Max Mustermann (+49 …) · Musterstr. 1 · Telekom Business 1G'
@@ -172,7 +175,7 @@ export function SiteSettingsView({
                 <button
                   key={opt.id}
                   type="button"
-                  disabled={userRole !== 'admin'}
+                  disabled={!canManageSites}
                   onClick={() => setIcon(opt.id)}
                   title={opt.label}
                   className="p-2 rounded-xl cursor-pointer transition-all disabled:opacity-60"
@@ -219,7 +222,7 @@ export function SiteSettingsView({
             <input
               value={subnetCidr}
               onChange={(e) => setSubnetCidr(e.target.value)}
-              disabled={userRole !== 'admin'}
+              disabled={!canManageSites}
               placeholder="192.168.178.0/24"
               className="m3-input w-full px-3.5 py-2 text-xs font-mono disabled:opacity-60"
             />
@@ -234,7 +237,7 @@ export function SiteSettingsView({
             <select
               value={gatewayNodeId}
               onChange={(e) => setGatewayNodeId(e.target.value)}
-              disabled={userRole !== 'admin'}
+              disabled={!canManageSites}
               className="m3-input w-full px-3.5 py-2 text-xs disabled:opacity-60"
             >
               <option value="">
@@ -261,7 +264,7 @@ export function SiteSettingsView({
         <textarea
           value={notes}
           onChange={(e) => setNotes(e.target.value)}
-          disabled={userRole !== 'admin'}
+          disabled={!canManageSites}
           rows={7}
           placeholder={
             isDe
@@ -273,7 +276,7 @@ export function SiteSettingsView({
       </div>
 
       {/* Danger Zone */}
-      {userRole === 'admin' && (
+      {canManageSites && (
         <div className="m3-card p-5 flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="text-xs font-bold" style={{ color: 'var(--md-offline)' }}>

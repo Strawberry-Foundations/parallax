@@ -461,7 +461,7 @@ export function DashboardView({
             <Wrench className="w-4 h-4" />
             {t('dash.runScript')}
           </button>
-          {activeSite && user.role === 'admin' && (
+          {activeSite && (user.role === 'admin' || user.extra_permissions?.includes('sites.manage')) && (
             <button
               onClick={onOpenSiteSettings}
               className="m3-btn-tonal px-3.5 py-2.5 text-xs inline-flex items-center gap-1.5"

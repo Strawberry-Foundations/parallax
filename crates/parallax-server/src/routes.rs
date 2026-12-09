@@ -4449,7 +4449,7 @@ async fn post_site(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Json(req): Json<CreateSiteRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("sites.manage") {
         return resp;
     }
     if req.name.trim().is_empty() {
@@ -4477,6 +4477,11 @@ async fn post_site(
     .await
     {
         Ok(site) => {
+            // If a non-admin with `sites.manage` creates a site, automatically grant
+            // them access to that site without exposing any other sites.
+            if user.role != Role::Admin {
+                let _ = db::grant_site_access_to_user(&state.db, user.id, site.id).await;
+            }
             db::write_audit_log(
                 &state.db,
                 Some(user.id),
@@ -4518,8 +4523,15 @@ async fn patch_site(
     Path(site_id): Path<Uuid>,
     Json(req): Json<PatchSiteRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("sites.manage") {
         return resp;
+    }
+    if user.role != Role::Admin && !user.can_access_site(Some(site_id)) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "access denied for this site" })),
+        )
+            .into_response();
     }
     match db::update_site(
         &state.db,
@@ -4549,8 +4561,15 @@ async fn remove_site(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Path(site_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("sites.manage") {
         return resp;
+    }
+    if user.role != Role::Admin && !user.can_access_site(Some(site_id)) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": "access denied for this site" })),
+        )
+            .into_response();
     }
     match db::delete_site(&state.db, site_id).await {
         Ok(true) => {

@@ -52,6 +52,7 @@ interface SettingsViewProps {
   serverVersion: string;
   publicUrl: string;
   nodes: NodeSummary[];
+  sites?: SiteSummary[];
   firingAlerts: FiringAlert[];
   activeSite: SiteSummary | null;
   onOpenNode: (id: string) => void;
@@ -66,6 +67,7 @@ export function SettingsView({
   serverVersion,
   publicUrl,
   nodes,
+  sites = [],
   firingAlerts,
   activeSite,
   onOpenNode,
@@ -98,6 +100,7 @@ export function SettingsView({
   const [tokens, setTokens] = useState<EnrollmentTokenRecord[]>([]);
   const [tokenTags, setTokenTags] = useState('production');
   const [tokenMaxUses, setTokenMaxUses] = useState(10);
+  const [tokenSiteId, setTokenSiteId] = useState<string>(activeSite?.id ?? '');
   const [apiKeys, setApiKeys] = useState<ApiKeyRecord[]>([]);
   const [keyName, setKeyName] = useState('');
   const [keyRole, setKeyRole] = useState<Role>('operator');
@@ -639,7 +642,29 @@ export function SettingsView({
 
               {canEnroll && (
                 <div className="flex flex-wrap items-end gap-2.5">
-                  <div className="flex-1 min-w-[180px]">
+                  <div className="w-48">
+                    <label
+                      className="block text-[10px] font-bold uppercase tracking-wider mb-1"
+                      style={{ color: 'var(--md-on-surface-muted)' }}
+                    >
+                      {isDe ? 'Standort' : 'Site'}
+                    </label>
+                    <select
+                      value={tokenSiteId || activeSite?.id || (!isAdmin && sites.length > 0 ? sites[0].id : '')}
+                      onChange={(e) => setTokenSiteId(e.target.value)}
+                      className="m3-input w-full px-3 py-2 text-xs"
+                    >
+                      {isAdmin && (
+                        <option value="">{isDe ? 'Ohne Standort (Global)' : 'No site (Global)'}</option>
+                      )}
+                      {sites.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex-1 min-w-[160px]">
                     <label
                       className="block text-[10px] font-bold uppercase tracking-wider mb-1"
                       style={{ color: 'var(--md-on-surface-muted)' }}
@@ -674,7 +699,16 @@ export function SettingsView({
                           .split(',')
                           .map((s) => s.trim())
                           .filter(Boolean);
-                        await api.createEnrollmentToken(tokenMaxUses, 168, tags, activeSite?.id ?? null);
+                        const chosenSite =
+                          tokenSiteId ||
+                          activeSite?.id ||
+                          (!isAdmin && sites.length > 0 ? sites[0].id : null);
+                        await api.createEnrollmentToken(
+                          tokenMaxUses,
+                          168,
+                          tags,
+                          chosenSite || null
+                        );
                         onToast(isDe ? 'Enrollment-Token erstellt.' : 'Enrollment token created.');
                         refreshEnrollmentAndKeys();
                       } catch (err) {

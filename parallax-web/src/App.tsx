@@ -729,8 +729,10 @@ export default function App() {
           totalOnlineNodes={totalOnlineCount}
           totalNodes={nodes.length}
           userRole={user.role}
+          userPermissions={user.extra_permissions ?? []}
           onSelectSite={selectSite}
           onSiteCreated={(created) => {
+            refreshAuth();
             refreshNodesAndMeta();
             selectSite(created);
           }}
@@ -1313,6 +1315,7 @@ export default function App() {
               site={activeSite}
               siteNodes={scopedNodes}
               userRole={user.role}
+              userPermissions={user.extra_permissions ?? []}
               onSaved={refreshNodesAndMeta}
               onDeleted={() => {
                 refreshNodesAndMeta();
@@ -1344,6 +1347,7 @@ export default function App() {
               serverVersion={serverVersion}
               publicUrl={publicUrl}
               nodes={scopedNodes}
+              sites={sites}
               firingAlerts={scopedFiringAlerts}
               activeSite={activeSite}
               onOpenNode={(id) => openNode(id, 'overview')}

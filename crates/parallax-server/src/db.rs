@@ -1026,6 +1026,35 @@ pub async fn update_user(
     Ok(true)
 }
 
+/// If a user has a restricted `allowed_site_ids` list (i.e. non-NULL), append `site_id`
+/// so they immediately gain access to a site they just created themselves.
+pub async fn grant_site_access_to_user(
+    pool: &SqlitePool,
+    user_id: Uuid,
+    site_id: Uuid,
+) -> anyhow::Result<()> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT allowed_site_ids FROM users WHERE id = ?1")
+            .bind(user_id.to_string())
+            .fetch_optional(pool)
+            .await?;
+    let Some((Some(raw_json),)) = row else {
+        return Ok(());
+    };
+    let mut ids: Vec<String> = serde_json::from_str(&raw_json).unwrap_or_default();
+    let sid_str = site_id.to_string();
+    if !ids.contains(&sid_str) {
+        ids.push(sid_str);
+        let updated = serde_json::to_string(&ids)?;
+        sqlx::query("UPDATE users SET allowed_site_ids = ?1 WHERE id = ?2")
+            .bind(updated)
+            .bind(user_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
 pub async fn revoke_user_sessions(pool: &SqlitePool, user_id: Uuid) -> anyhow::Result<u64> {
     let res = sqlx::query("DELETE FROM sessions WHERE user_id = ?1")
         .bind(user_id.to_string())

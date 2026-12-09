@@ -44,6 +44,7 @@ interface WorkspaceSwitcherProps {
   totalOnlineNodes: number;
   totalNodes: number;
   userRole: Role;
+  userPermissions?: string[];
   onSelectSite: (site: SiteSummary | null) => void;
   onSiteCreated: (site: SiteSummary) => void;
   onToast: (msg: string) => void;
@@ -57,12 +58,14 @@ export function WorkspaceSwitcher({
   totalOnlineNodes,
   totalNodes,
   userRole,
+  userPermissions = [],
   onSelectSite,
   onSiteCreated,
   onToast,
 }: WorkspaceSwitcherProps) {
   const { locale, t } = useI18n();
   const isDe = locale === 'de';
+  const canManageSites = userRole === 'admin' || userPermissions.includes('sites.manage');
   const ref = useRef<HTMLDivElement | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState('');
@@ -259,7 +262,7 @@ export function WorkspaceSwitcher({
             })}
           </div>
 
-          {userRole === 'admin' && (
+          {canManageSites && (
             <>
               <div className="my-1 border-t" style={{ borderColor: 'var(--md-outline-variant)' }} />
               <button
