@@ -49,17 +49,14 @@ jobs:
           - target: x86_64-unknown-linux-musl
             packages: "-p parallax-server -p parallax-agent -p parallax-cli"
             ext: ""
-            install_cmd: "pipx install cargo-zigbuild && pipx inject cargo-zigbuild ziglang"
             use_zigbuild: "true"
           - target: aarch64-unknown-linux-musl
             packages: "-p parallax-agent -p parallax-cli"
             ext: ""
-            install_cmd: "pipx install cargo-zigbuild && pipx inject cargo-zigbuild ziglang"
             use_zigbuild: "true"
           - target: x86_64-pc-windows-gnu
             packages: "-p parallax-agent -p parallax-cli"
             ext: ".exe"
-            install_cmd: "sudo apt-get update && sudo apt-get install -y mingw-w64"
             use_zigbuild: "false"
 
     steps:
@@ -72,8 +69,17 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
+      - uses: mlugg/setup-zig@v2
+        if: matrix.use_zigbuild == 'true'
+        with:
+          version: 0.13.0
       - name: Install cross-compilation toolchain
-        run: ${{ matrix.install_cmd }}
+        run: |
+          if [ "${{ matrix.use_zigbuild }}" = "true" ]; then
+            cargo install cargo-zigbuild --locked
+          else
+            sudo apt-get update && sudo apt-get install -y mingw-w64
+          fi
       - name: Build release binaries
         run: |
           if [ "${{ matrix.use_zigbuild }}" = "true" ]; then
