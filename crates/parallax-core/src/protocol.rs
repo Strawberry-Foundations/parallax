@@ -21,10 +21,10 @@ pub enum StreamOpenHeader {
         rows: u16,
         shell: Option<String>,
         /// Terminal security mode: `"login"` (OS login prompt), `"user"` (specific user), or `"root"` (direct shell).
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
         /// Target local username when `mode == Some("user")`.
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
     },
     Tunnel(TunnelRequest),
@@ -435,6 +435,9 @@ pub struct NodeSummary {
     pub terminal_mode: String,
     #[serde(default)]
     pub terminal_user: Option<String>,
+    /// Aggregated worst status of enabled monitoring checks (`"pass"`, `"warn"`, `"fail"`).
+    #[serde(default)]
+    pub check_status: Option<String>,
     pub telemetry: Option<TelemetryPayload>,
 }
 

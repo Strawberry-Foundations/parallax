@@ -181,6 +181,7 @@ export default function App() {
   const [drawerCollapsed, setDrawerCollapsed] = useState(false);
   const [updatingOs, setUpdatingOs] = useState(false);
   const [updatingAgent, setUpdatingAgent] = useState(false);
+  const [powerMenuOpen, setPowerMenuOpen] = useState(false);
 
   function openInDockedDrawer(
     node: NodeSummary,
@@ -395,6 +396,7 @@ export default function App() {
     const m = activeNode?.terminal_mode;
     setTermModeDraft(m === 'user' || m === 'root' ? m : 'login');
     setTermUserDraft(activeNode?.terminal_user ?? '');
+    setPowerMenuOpen(false);
   }, [activeNode?.id]);
 
   const activeSite = useMemo(
@@ -904,11 +906,26 @@ export default function App() {
                         className={`w-2 h-2 rounded-full shrink-0 ${
                           n.status === 'online' ? 'animate-pulse' : ''
                         }`}
+                        title={
+                          n.status !== 'online'
+                            ? 'Offline'
+                            : n.check_status === 'fail'
+                              ? locale === 'de'
+                                ? 'Check fehlgeschlagen'
+                                : 'Check failing'
+                              : n.check_status === 'warn'
+                                ? locale === 'de'
+                                  ? 'Check-Warnung aktiv'
+                                  : 'Check warning active'
+                                : 'Online'
+                        }
                         style={{
                           background:
-                            n.status === 'online'
-                              ? 'var(--md-online)'
-                              : 'var(--md-on-surface-muted)',
+                            n.status !== 'online'
+                              ? 'var(--md-on-surface-muted)'
+                              : n.check_status === 'warn' || n.check_status === 'fail'
+                                ? 'var(--md-warn)'
+                                : 'var(--md-online)',
                         }}
                       />
                       <span className="text-xs font-semibold truncate">{n.hostname}</span>
@@ -1460,15 +1477,87 @@ export default function App() {
                   </button>
                   {(user.role === 'admin' || user.extra_permissions?.includes('nodes.manage')) && (
                     <>
-                      {activeNode.status === 'online' && user.role === 'admin' && (
+                      <div className="relative">
                         <button
-                          onClick={() => handleNodePower(activeNode, 'reboot')}
-                          className="m3-btn-tonal p-2.5"
-                          title="Reboot"
+                          onClick={() => setPowerMenuOpen((v) => !v)}
+                          disabled={activeNode.status !== 'online' && !activeNode.mac_address}
+                          className="m3-btn-tonal px-3.5 py-2.5 text-xs inline-flex items-center gap-1.5"
+                          title={locale === 'de' ? 'Power-Optionen (Neustart / Herunterfahren)' : 'Power options (Reboot / Shutdown)'}
                         >
-                          <RotateCw className="w-4 h-4" />
+                          <Power className="w-4 h-4" />
+                          <span>Power</span>
                         </button>
-                      )}
+                        {powerMenuOpen && (
+                          <>
+                            <div
+                              className="fixed inset-0 z-30"
+                              onClick={() => setPowerMenuOpen(false)}
+                            />
+                            <div
+                              className="absolute right-0 mt-1.5 w-48 rounded-2xl border p-1.5 z-40 space-y-1 m3-pop"
+                              style={{
+                                background: 'var(--md-surface-card)',
+                                borderColor: 'var(--md-outline-variant)',
+                                boxShadow: 'var(--md-elev-2)',
+                              }}
+                            >
+                              {activeNode.status === 'online' && (
+                                <>
+                                  <button
+                                    onClick={() => {
+                                      setPowerMenuOpen(false);
+                                      handleNodePower(activeNode, 'reboot');
+                                    }}
+                                    className="w-full px-3 py-2 rounded-xl text-left text-xs font-semibold flex items-center gap-2 cursor-pointer hover:bg-[var(--md-secondary-container)]"
+                                  >
+                                    <RotateCw className="w-3.5 h-3.5" style={{ color: 'var(--md-warn)' }} />
+                                    {locale === 'de' ? 'Neustarten (Reboot)' : 'Reboot'}
+                                  </button>
+                                  <button
+                                    onClick={() => {
+                                      setPowerMenuOpen(false);
+                                      handleNodePower(activeNode, 'shutdown');
+                                    }}
+                                    className="w-full px-3 py-2 rounded-xl text-left text-xs font-semibold flex items-center gap-2 cursor-pointer hover:bg-[var(--md-offline-container)]"
+                                    style={{ color: 'var(--md-offline)' }}
+                                  >
+                                    <Power className="w-3.5 h-3.5" />
+                                    {locale === 'de' ? 'Herunterfahren' : 'Shutdown'}
+                                  </button>
+                                </>
+                              )}
+                              {activeNode.status !== 'online' && activeNode.mac_address && (
+                                <button
+                                  onClick={async () => {
+                                    setPowerMenuOpen(false);
+                                    const relay = scopedNodes.find(
+                                      (n) => n.status === 'online' && n.id !== activeNode.id
+                                    );
+                                    if (!relay) {
+                                      return showToast(
+                                        locale === 'de'
+                                          ? 'Kein Online-Relay-Gerät für Wake-on-LAN verfügbar.'
+                                          : 'No online relay device available for Wake-on-LAN.'
+                                      );
+                                    }
+                                    await api.wakeOnLan(relay.id, activeNode.mac_address!);
+                                    showToast(
+                                      locale === 'de'
+                                        ? `Wake-on-LAN Magic Packet via ${relay.hostname} gesendet.`
+                                        : `Wake-on-LAN magic packet sent via ${relay.hostname}.`
+                                    );
+                                  }}
+                                  className="w-full px-3 py-2 rounded-xl text-left text-xs font-semibold flex items-center gap-2 cursor-pointer hover:bg-[var(--md-online-container)]"
+                                  style={{ color: 'var(--md-online)' }}
+                                >
+                                  <Power className="w-3.5 h-3.5" />
+                                  Wake-on-LAN
+                                </button>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
                       <button
                         onClick={async () => {
                           if (!confirm(`Revoke node token for '${activeNode.hostname}' and disconnect immediately?`)) return;

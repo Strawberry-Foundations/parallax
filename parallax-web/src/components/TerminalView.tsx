@@ -156,10 +156,15 @@ function TerminalPane({ node, theme, visible, splitOpen }: TerminalPaneProps) {
         termRef.current?.write(String(ev.data));
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (keepaliveRef.current) {
         window.clearInterval(keepaliveRef.current);
         keepaliveRef.current = null;
+      }
+      if (ev.code !== 1000 && ev.code !== 1005) {
+        termRef.current?.write(
+          `\r\n\x1b[33m[parallax] WebSocket closed (code ${ev.code}${ev.reason ? `: ${ev.reason}` : ''})\x1b[0m\r\n`
+        );
       }
       setStatus('disconnected');
     };
@@ -180,7 +185,7 @@ function TerminalPane({ node, theme, visible, splitOpen }: TerminalPaneProps) {
     if (node && node.status === 'online') connect();
     else disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [node?.id]);
+  }, [node?.id, node?.status]);
 
   return (
     <div className={`flex-col h-full gap-2.5 ${visible ? 'flex' : 'hidden'}`}>

@@ -645,6 +645,9 @@ async fn get_nodes(
         Ok(nodes) => {
             let agents = state.agents.read().await;
             let manifest = releases::load_manifest(&state.releases_dir).await;
+            let check_statuses = db::get_node_worst_check_statuses(&state.db)
+                .await
+                .unwrap_or_default();
             let visible: Vec<_> = nodes
                 .into_iter()
                 .filter(|n| user.can_access_node_full(&n.tags, n.site_id.or(n.group_id)))
@@ -669,6 +672,7 @@ async fn get_nodes(
                             node.available_agent_version = Some(art.version.clone());
                         }
                     }
+                    node.check_status = check_statuses.get(&node.id).cloned();
                     node
                 })
                 .collect();
@@ -1457,16 +1461,36 @@ async fn handle_terminal_ws(
         return;
     }
 
-    match read_json_frame::<_, StreamOpenAck>(&mut pty_stream, MAX_CONTROL_FRAME_BYTES).await {
-        Ok(Some(StreamOpenAck::Ok)) => {}
-        Ok(Some(StreamOpenAck::Error { message })) => {
+    match timeout(
+        Duration::from_secs(12),
+        read_json_frame::<_, StreamOpenAck>(&mut pty_stream, MAX_CONTROL_FRAME_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(Some(StreamOpenAck::Ok))) => {}
+        Ok(Ok(Some(StreamOpenAck::Error { message }))) => {
             let _ = ws
-                .send(WsMessage::Text(format!("Agent PTY error: {message}\r\n").into()))
+                .send(WsMessage::Text(format!("\r\n[parallax] Agent PTY error: {message}\r\n").into()))
                 .await;
             return;
         }
-        other => {
+        Ok(other) => {
             warn!(node_id = %agent.node_id, ?other, "unexpected PTY handshake response");
+            let _ = ws
+                .send(WsMessage::Text(
+                    "\r\n[parallax] PTY handshake failed (agent closed stream unexpectedly — please check agent logs or update the agent).\r\n"
+                        .into(),
+                ))
+                .await;
+            return;
+        }
+        Err(_) => {
+            warn!(node_id = %agent.node_id, "PTY handshake timed out");
+            let _ = ws
+                .send(WsMessage::Text(
+                    "\r\n[parallax] PTY handshake timed out waiting for agent response.\r\n".into(),
+                ))
+                .await;
             return;
         }
     }
@@ -5006,7 +5030,7 @@ async fn node_power_action(
     Path(node_id): Path<Uuid>,
     Json(req): Json<PowerActionRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("nodes.manage") {
         return resp;
     }
     if let Err(resp) = ensure_node_access(&state, &user, node_id).await {

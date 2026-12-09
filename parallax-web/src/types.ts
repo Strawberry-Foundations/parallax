@@ -172,6 +172,7 @@ export interface NodeSummary {
   host_details?: HostDetails | null;
   terminal_mode?: 'login' | 'user' | 'root' | string;
   terminal_user?: string | null;
+  check_status?: 'pass' | 'warn' | 'fail' | string | null;
   telemetry: TelemetryPayload | null;
 }
 

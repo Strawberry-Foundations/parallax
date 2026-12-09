@@ -1922,11 +1922,54 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
                 .try_get::<String, _>("terminal_mode")
                 .unwrap_or_else(|_| "login".to_string()),
             terminal_user: row.try_get("terminal_user").ok().flatten(),
+            check_status: None,
             telemetry: None,
         });
     }
 
     Ok(nodes)
+}
+
+/// Returns per-node worst check status (`"fail"` > `"warn"` > `"pass"`) across all enabled checks.
+pub async fn get_node_worst_check_statuses(
+    pool: &SqlitePool,
+) -> anyhow::Result<std::collections::HashMap<Uuid, String>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        r#"
+        SELECT r.node_id, r.status
+        FROM check_results r
+        INNER JOIN node_checks c ON c.id = r.check_id
+        WHERE c.enabled = 1
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let rank = |s: &str| match s {
+        "fail" => 3,
+        "warn" => 2,
+        "pass" => 1,
+        _ => 0,
+    };
+
+    let mut map: std::collections::HashMap<Uuid, String> = std::collections::HashMap::new();
+    for (nid_str, status) in rows {
+        if let Ok(nid) = Uuid::parse_str(&nid_str) {
+            let st_lower = status.to_ascii_lowercase();
+            let new_r = rank(&st_lower);
+            if new_r == 0 {
+                continue;
+            }
+            let replace = map
+                .get(&nid)
+                .map(|cur| new_r > rank(cur))
+                .unwrap_or(true);
+            if replace {
+                map.insert(nid, st_lower);
+            }
+        }
+    }
+    Ok(map)
 }
 
 // ---------------------------------------------------------------------------

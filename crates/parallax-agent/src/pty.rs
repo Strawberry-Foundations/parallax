@@ -86,6 +86,9 @@ fn build_pty_command(
     #[cfg(unix)]
     {
         let is_root = unsafe { libc::geteuid() == 0 };
+        let default_path = std::env::var("PATH").unwrap_or_else(|_| {
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()
+        });
 
         if mode_norm == "login" {
             if is_root {
@@ -96,8 +99,16 @@ fn build_pty_command(
                 } else {
                     "login"
                 };
-                let mut cmd = CommandBuilder::new(login_bin);
+                // Run /bin/login inside a thin sh wrapper so that if PAM/utmp rejects
+                // /bin/login (e.g. inside LXC/Docker containers), it gracefully falls back
+                // to an interactive `su -` username/password prompt instead of dropping the terminal.
+                let mut cmd = CommandBuilder::new("/bin/sh");
+                cmd.arg("-c");
+                cmd.arg(format!(
+                    r#"{login_bin}; RC=$?; if [ $RC -ne 0 ]; then printf "\r\nLogin: "; read -r U && [ -n "$U" ] && exec su - "$U"; fi"#
+                ));
                 cmd.env("TERM", "xterm-256color");
+                cmd.env("PATH", &default_path);
                 info!(mode = "login", bin = login_bin, "spawning interactive OS login prompt");
                 return Ok(cmd);
             } else {
@@ -106,6 +117,7 @@ fn build_pty_command(
                 let shell = shell_override.unwrap_or_else(default_shell);
                 let mut cmd = CommandBuilder::new(&shell);
                 cmd.env("TERM", "xterm-256color");
+                cmd.env("PATH", &default_path);
                 info!(
                     mode = "login-unprivileged-fallback",
                     shell = %shell,
@@ -153,6 +165,7 @@ fn build_pty_command(
                     c
                 };
                 cmd.env("TERM", "xterm-256color");
+                cmd.env("PATH", &default_path);
                 info!(mode = "user", user = %username, "spawning login shell as non-root user");
                 return Ok(cmd);
             } else {
@@ -162,12 +175,14 @@ fn build_pty_command(
                     let shell = shell_override.unwrap_or_else(default_shell);
                     let mut cmd = CommandBuilder::new(&shell);
                     cmd.env("TERM", "xterm-256color");
+                    cmd.env("PATH", &default_path);
                     return Ok(cmd);
                 }
                 let mut cmd = CommandBuilder::new("su");
                 cmd.arg("-");
                 cmd.arg(username);
                 cmd.env("TERM", "xterm-256color");
+                cmd.env("PATH", &default_path);
                 info!(mode = "user", user = %username, "spawning su prompt for target user");
                 return Ok(cmd);
             }
