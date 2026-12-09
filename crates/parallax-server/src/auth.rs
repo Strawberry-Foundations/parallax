@@ -1,13 +1,13 @@
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::password_hash::phc::PasswordHash;
+use argon2::password_hash::{PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
-use rand::RngCore;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
-use totp_rs::{Algorithm, Secret, TOTP};
+use totp_rs::{Algorithm, Builder, Secret, Totp};
 use uuid::Uuid;
 
 use crate::db;
@@ -78,12 +78,8 @@ impl AuthUser {
 }
 
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
-    let mut salt_bytes = [0u8; 16];
-    rand::rng().fill_bytes(&mut salt_bytes);
-    let salt = SaltString::encode_b64(&salt_bytes)
-        .map_err(|e| anyhow::anyhow!("salt encoding failed: {e}"))?;
     let hash = Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map_err(|e| anyhow::anyhow!("argon2 hashing failed: {e}"))?
         .to_string();
     Ok(hash)
@@ -98,30 +94,31 @@ pub fn verify_password(password: &str, hash: &str) -> bool {
         .is_ok()
 }
 
-pub fn build_totp(username: &str, secret_base32: &str) -> anyhow::Result<TOTP> {
-    let secret = Secret::Encoded(secret_base32.to_string())
-        .to_bytes()
+pub fn build_totp(username: &str, secret_base32: &str) -> anyhow::Result<Totp> {
+    let secret = Secret::try_from_base32(secret_base32)
         .map_err(|e| anyhow::anyhow!("invalid TOTP base32 secret: {e}"))?;
-    let totp = TOTP::new(
-        Algorithm::SHA1,
-        6,
-        1,
-        30,
-        secret,
-        Some("Parallax".to_string()),
-        username.to_string(),
-    )
-    .map_err(|e| anyhow::anyhow!("failed to construct TOTP: {e}"))?;
+    let totp = Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(secret)
+        .with_issuer(Some("Parallax"))
+        .with_account_name(username)
+        .build()
+        .map_err(|e| anyhow::anyhow!("failed to construct TOTP: {e}"))?;
     Ok(totp)
 }
 
 pub fn generate_totp_setup(username: &str) -> anyhow::Result<(String, String, String)> {
-    let secret = Secret::generate_secret();
-    let secret_base32 = secret.to_encoded().to_string();
+    let secret = Secret::generate();
+    let secret_base32 = secret.to_base32();
     let totp = build_totp(username, &secret_base32)?;
-    let otpauth_url = totp.get_url();
+    let otpauth_url = totp
+        .to_url()
+        .map_err(|e| anyhow::anyhow!("failed to generate TOTP URL: {e}"))?;
     let qr_base64 = totp
-        .get_qr_base64()
+        .to_qr_base64()
         .map_err(|e| anyhow::anyhow!("failed to generate TOTP QR code: {e}"))?;
     Ok((secret_base32, otpauth_url, qr_base64))
 }
@@ -134,7 +131,7 @@ pub fn verify_totp_code(username: &str, secret_base32: &str, code: &str) -> bool
     let Ok(totp) = build_totp(username, secret_base32) else {
         return false;
     };
-    totp.check_current(&cleaned).unwrap_or(false)
+    totp.check_current(&cleaned).is_some()
 }
 
 pub fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {

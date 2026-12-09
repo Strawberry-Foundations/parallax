@@ -6,7 +6,7 @@ use parallax_core::{
     EnrollRequest, EnrollResponse, HostDetails, NodeSummary, ScriptEnvVar, ScriptRecord,
     ScriptRunRecord, SiteSummary, TerminalSessionSummary, TunnelPreset,
 };
-use rand::RngCore;
+use rand::Rng;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{
@@ -2480,7 +2480,7 @@ pub async fn delete_user_api_key(
 pub async fn vacuum_backup_to(pool: &SqlitePool, dest_path: &std::path::Path) -> anyhow::Result<()> {
     let escaped = dest_path.to_string_lossy().replace('\'', "''");
     let query = format!("VACUUM INTO '{escaped}'");
-    sqlx::query(&query).execute(pool).await?;
+    sqlx::query(sqlx::AssertSqlSafe(query)).execute(pool).await?;
     Ok(())
 }
 

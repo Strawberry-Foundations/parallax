@@ -16,7 +16,9 @@ pub async fn fetch_processes_and_services(
 
     // Run blocking sysinfo snapshot on a blocking thread with a brief CPU delta window
     let processes = tokio::task::spawn_blocking(move || {
-        let mut sys = System::new();
+        let Ok(mut sys) = System::new() else {
+            return Vec::new();
+        };
         sys.refresh_processes(ProcessesToUpdate::All, true);
         std::thread::sleep(Duration::from_millis(180));
         sys.refresh_processes(ProcessesToUpdate::All, true);
@@ -126,7 +128,9 @@ pub async fn kill_process(request_id: Uuid, pid: u32, force: bool) -> ControlMes
     }
 
     let result = tokio::task::spawn_blocking(move || {
-        let mut sys = System::new();
+        let Ok(mut sys) = System::new() else {
+            return (false, "Failed to initialize system info".to_string());
+        };
         sys.refresh_processes(ProcessesToUpdate::All, true);
         let Some(proc_) = sys.process(Pid::from_u32(pid)) else {
             return (false, format!("Process PID {pid} not found"));
@@ -286,10 +290,14 @@ pub async fn handle_power_action(request_id: Uuid, action: String) -> ControlMes
 /// Collect rich hardware, OS, disk partitions, network interfaces, and pending OS package updates.
 pub async fn collect_host_details() -> HostDetails {
     let base = tokio::task::spawn_blocking(|| {
-        let mut sys = System::new_all();
+        let Ok(mut sys) = System::new_all() else {
+            return HostDetails::default();
+        };
         sys.refresh_all();
-        let disks_obj = Disks::new_with_refreshed_list();
-        let networks_obj = Networks::new_with_refreshed_list();
+        let disks_obj = Disks::new_with_refreshed_list()
+            .unwrap_or_else(|_| Disks::new().expect("sysinfo Disks::new"));
+        let networks_obj = Networks::new_with_refreshed_list()
+            .unwrap_or_else(|_| Networks::new().expect("sysinfo Networks::new"));
 
         let cpus = sys.cpus();
         let cpu_brand = cpus
@@ -299,15 +307,15 @@ pub async fn collect_host_details() -> HostDetails {
             .unwrap_or_else(|| std::env::consts::ARCH.to_string());
         let cpu_freq_mhz = cpus.first().map(|c| c.frequency()).unwrap_or(0);
         let cpu_threads = cpus.len();
-        let cpu_cores = sys.physical_core_count().unwrap_or(cpu_threads);
-        let kernel_version = System::kernel_version().unwrap_or_else(|| "unknown".to_string());
+        let cpu_cores = System::physical_core_count().unwrap_or(cpu_threads);
+        let kernel_version = System::kernel_version().unwrap_or_else(|_| "unknown".to_string());
         let os_pretty = System::long_os_version()
-            .or_else(System::name)
-            .unwrap_or_else(|| std::env::consts::OS.to_string());
+            .or_else(|_| System::name())
+            .unwrap_or_else(|_| std::env::consts::OS.to_string());
 
         let mut seen_mounts = HashSet::new();
         let mut disks = Vec::new();
-        for d in disks_obj.list() {
+        for d in disks_obj.iter() {
             let total = d.total_space();
             if total == 0 {
                 continue;
@@ -327,8 +335,9 @@ pub async fn collect_host_details() -> HostDetails {
         disks.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
 
         let mut net_interfaces = Vec::new();
-        for (iface, data) in networks_obj.list() {
-            if iface == "lo" || iface.starts_with("lo0") {
+        for (iface, data) in networks_obj.iter() {
+            let iface_name = iface.to_string_lossy();
+            if iface_name == "lo" || iface_name.starts_with("lo0") {
                 continue;
             }
             let ips: Vec<String> = data
@@ -337,7 +346,7 @@ pub async fn collect_host_details() -> HostDetails {
                 .map(|n| n.addr.to_string())
                 .collect();
             net_interfaces.push(NetInterfaceInfo {
-                name: iface.to_string(),
+                name: iface_name.into_owned(),
                 mac: data.mac_address().to_string(),
                 ips,
             });
@@ -353,7 +362,7 @@ pub async fn collect_host_details() -> HostDetails {
             os_pretty,
             total_memory_bytes: sys.total_memory(),
             total_swap_bytes: sys.total_swap(),
-            boot_time: System::boot_time(),
+            boot_time: System::boot_time().unwrap_or(0),
             disks,
             net_interfaces,
             package_manager: None,

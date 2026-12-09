@@ -14,11 +14,13 @@ pub struct TelemetryCollector {
 
 impl TelemetryCollector {
     pub fn new() -> Self {
-        let mut sys = System::new_all();
+        let mut sys = System::new_all().unwrap_or_else(|_| System::new().expect("sysinfo System::new"));
         sys.refresh_cpu_usage();
         sys.refresh_memory();
-        let disks = Disks::new_with_refreshed_list();
-        let networks = Networks::new_with_refreshed_list();
+        let disks = Disks::new_with_refreshed_list()
+            .unwrap_or_else(|_| Disks::new().expect("sysinfo Disks::new"));
+        let networks = Networks::new_with_refreshed_list()
+            .unwrap_or_else(|_| Networks::new().expect("sysinfo Networks::new"));
         Self {
             sys,
             disks,
@@ -30,8 +32,8 @@ impl TelemetryCollector {
     pub fn collect(&mut self) -> TelemetryPayload {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
-        self.disks.refresh(true);
-        self.networks.refresh(true);
+        let _ = self.disks.refresh(true);
+        let _ = self.networks.refresh(true);
 
         let now = Instant::now();
         let elapsed_secs = now
@@ -42,9 +44,10 @@ impl TelemetryCollector {
 
         let mut rx_delta: u64 = 0;
         let mut tx_delta: u64 = 0;
-        for (iface, data) in self.networks.list() {
+        for (iface, data) in self.networks.iter() {
+            let iface_name = iface.to_string_lossy();
             // Skip loopback interface for cleaner external network traffic readings
-            if iface == "lo" || iface.starts_with("lo0") {
+            if iface_name == "lo" || iface_name.starts_with("lo0") {
                 continue;
             }
             rx_delta = rx_delta.saturating_add(data.received());
@@ -63,7 +66,7 @@ impl TelemetryCollector {
         let mut disk_total_bytes = 0u64;
         let mut disk_used_bytes = 0u64;
 
-        for disk in self.disks.list() {
+        for disk in self.disks.iter() {
             let total = disk.total_space();
             if total == 0 {
                 continue;
@@ -77,7 +80,7 @@ impl TelemetryCollector {
             disk_used_bytes = disk_used_bytes.saturating_add(used);
         }
 
-        let load = System::load_average();
+        let load = System::load_average().unwrap_or_default();
 
         TelemetryPayload {
             timestamp: Utc::now().timestamp(),
@@ -89,7 +92,7 @@ impl TelemetryCollector {
             load_avg_1m: load.one,
             load_avg_5m: load.five,
             load_avg_15m: load.fifteen,
-            uptime_secs: System::uptime(),
+            uptime_secs: System::uptime().unwrap_or(0),
             net_rx_bytes_per_sec,
             net_tx_bytes_per_sec,
         }
@@ -97,10 +100,10 @@ impl TelemetryCollector {
 }
 
 pub fn host_metadata() -> (String, String, String) {
-    let hostname = System::host_name().unwrap_or_else(|| "unknown-host".to_string());
+    let hostname = System::host_name().unwrap_or_else(|_| "unknown-host".to_string());
     let os_info = System::long_os_version()
-        .or_else(System::name)
-        .unwrap_or_else(|| std::env::consts::OS.to_string());
+        .or_else(|_| System::name())
+        .unwrap_or_else(|_| std::env::consts::OS.to_string());
     let arch = std::env::consts::ARCH.to_string();
     (hostname, os_info, arch)
 }
