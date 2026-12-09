@@ -10,6 +10,7 @@ mod tunnel;
 mod updater;
 mod wol;
 
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,6 +22,7 @@ use parallax_core::{
     read_control_message, read_json_frame, write_control_message, ControlMessage, EnrollRequest,
     EnrollResponse, StreamOpenHeader, WsByteStream, YamuxSession, MAX_CONTROL_FRAME_BYTES,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use tokio::time::{interval, sleep, MissedTickBehavior};
 use tokio_tungstenite::connect_async;
@@ -33,14 +35,77 @@ use tracing_subscriber::EnvFilter;
 use crate::log_buffer::LogRingBuffer;
 use crate::telemetry::{detect_local_ip, host_metadata, TelemetryCollector};
 
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AgentState {
+    server: String,
+    node_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    node_id: Option<String>,
+}
+
+fn resolve_state_file(explicit: Option<&Path>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p.to_path_buf();
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            return PathBuf::from(appdata).join("parallax").join("agent.json");
+        }
+        return PathBuf::from("C:\\ProgramData\\Parallax\\agent.json");
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return PathBuf::from(xdg).join("parallax").join("agent.json");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return PathBuf::from(home)
+                    .join(".config")
+                    .join("parallax")
+                    .join("agent.json");
+            }
+        }
+        PathBuf::from("/var/lib/parallax/agent.json")
+    }
+}
+
+fn load_agent_state(path: &Path) -> Option<AgentState> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let state: AgentState = serde_json::from_str(&raw).ok()?;
+    if state.node_token.trim().is_empty() {
+        return None;
+    }
+    Some(state)
+}
+
+fn save_agent_state(path: &Path, state: &AgentState) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create state directory {}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(state)?;
+    std::fs::write(path, json)
+        .with_context(|| format!("failed to write agent state to {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "parallax-agent", version, about = "Parallax Lightweight Node Daemon")]
 struct Args {
-    /// Parallax server base URL (e.g. http://127.0.0.1:8080 or wss://parallax.example.com).
-    #[arg(long, env = "PARALLAX_SERVER", default_value = "http://127.0.0.1:8080")]
-    server: String,
+    /// Parallax server base URL (falls back to saved state, then http://127.0.0.1:8080).
+    #[arg(long, env = "PARALLAX_SERVER")]
+    server: Option<String>,
 
-    /// Permanent node authentication token issued by /api/v1/enroll.
+    /// Permanent node authentication token issued by /api/v1/enroll (saved locally automatically).
     #[arg(long, env = "PARALLAX_TOKEN")]
     token: Option<String>,
 
@@ -48,6 +113,10 @@ struct Args {
     /// or when the current node token is revoked (HTTP 401).
     #[arg(long, env = "PARALLAX_ENROLL_TOKEN")]
     enroll_token: Option<String>,
+
+    /// Path to local state file storing the server URL and permanent node token.
+    #[arg(long, env = "PARALLAX_STATE_FILE")]
+    state_file: Option<PathBuf>,
 
     /// Interval in seconds between telemetry pushes.
     #[arg(long, env = "PARALLAX_TELEMETRY_INTERVAL", default_value_t = 2)]
@@ -457,19 +526,62 @@ async fn main() -> anyhow::Result<()> {
     updater::spawn_rollback_watchdog(handshake_ok.clone());
 
     let args = Args::parse();
-    let ws_url = to_ws_agent_url(&args.server)?;
+    let state_path = resolve_state_file(args.state_file.as_deref());
+    let saved_state = load_agent_state(&state_path);
 
-    let mut node_token = match (args.token, args.enroll_token.as_deref()) {
-        (Some(token), _) => token,
-        (None, Some(enroll_token)) => {
-            info!(server = %args.server, "enrolling agent using enrollment token");
-            let enrolled = enroll_with_server(&args.server, enroll_token).await?;
+    let server_url = args
+        .server
+        .clone()
+        .or_else(|| saved_state.as_ref().map(|s| s.server.clone()))
+        .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+    let ws_url = to_ws_agent_url(&server_url)?;
+
+    let mut node_token = match (
+        args.token.clone(),
+        saved_state.as_ref(),
+        args.enroll_token.as_deref(),
+    ) {
+        (Some(token), _, _) => {
+            let st = AgentState {
+                server: server_url.clone(),
+                node_token: token.clone(),
+                node_id: saved_state.and_then(|s| s.node_id),
+            };
+            if let Err(err) = save_agent_state(&state_path, &st) {
+                warn!(path = %state_path.display(), "could not persist agent state: {err:#}");
+            } else {
+                info!(path = %state_path.display(), "saved agent credentials locally");
+            }
+            token
+        }
+        (None, Some(saved), _) => {
+            info!(
+                path = %state_path.display(),
+                server = %server_url,
+                "loaded saved node credentials"
+            );
+            saved.node_token.clone()
+        }
+        (None, None, Some(enroll_token)) => {
+            info!(server = %server_url, "enrolling agent using enrollment token");
+            let enrolled = enroll_with_server(&server_url, enroll_token).await?;
             info!(node_id = %enrolled.node_id, "enrollment succeeded");
+            let st = AgentState {
+                server: server_url.clone(),
+                node_token: enrolled.node_token.clone(),
+                node_id: Some(enrolled.node_id.to_string()),
+            };
+            if let Err(err) = save_agent_state(&state_path, &st) {
+                warn!(path = %state_path.display(), "could not persist enrolled credentials: {err:#}");
+            } else {
+                info!(path = %state_path.display(), "saved enrolled credentials locally");
+            }
             enrolled.node_token
         }
-        (None, None) => {
+        (None, None, None) => {
             return Err(anyhow!(
-                "missing authentication: pass --token <NODE_TOKEN> or --enroll-token <ENROLL_TOKEN>"
+                "missing authentication: pass --token <NODE_TOKEN> or --enroll-token <ENROLL_TOKEN> (no saved credentials found at {})",
+                state_path.display()
             ));
         }
     };
@@ -497,12 +609,21 @@ async fn main() -> anyhow::Result<()> {
             }
             SessionExit::Unauthorized => {
                 warn!("server rejected node token with HTTP 401/403 (token revoked or invalid)");
+                if state_path.exists() {
+                    let _ = std::fs::remove_file(&state_path);
+                }
                 if let Some(ref enroll_tok) = args.enroll_token {
                     info!("attempting clean re-enrollment using configured enrollment token");
-                    match enroll_with_server(&args.server, enroll_tok).await {
+                    match enroll_with_server(&server_url, enroll_tok).await {
                         Ok(enrolled) => {
                             info!(node_id = %enrolled.node_id, "re-enrollment succeeded");
                             node_token = enrolled.node_token;
+                            let st = AgentState {
+                                server: server_url.clone(),
+                                node_token: node_token.clone(),
+                                node_id: Some(enrolled.node_id.to_string()),
+                            };
+                            let _ = save_agent_state(&state_path, &st);
                             backoff = Duration::from_secs(1);
                             continue;
                         }

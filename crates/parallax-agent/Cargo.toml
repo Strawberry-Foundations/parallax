@@ -13,6 +13,8 @@ hex.workspace = true
 parallax-core = { workspace = true, features = ["tungstenite"] }
 portable-pty.workspace = true
 reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 sysinfo.workspace = true
 tokio.workspace = true

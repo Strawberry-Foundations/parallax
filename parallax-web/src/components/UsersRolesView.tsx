@@ -25,12 +25,53 @@ interface UsersRolesViewProps {
   onToast: (msg: string) => void;
 }
 
+const ROLE_COPY_DE: Record<
+  Role,
+  { title: string; description: string; permissions: string[] }
+> = {
+  admin: {
+    title: 'Administrator',
+    description:
+      'Vollständige Kontrolle über Flotte, Sicherheitsrichtlinien, Benutzer, API-Keys und Datei-Uploads.',
+    permissions: [
+      'Benutzer, Rollen & Tag-Scopes verwalten',
+      'Enrollment-Tokens & CLI API-Keys erstellen und widerrufen',
+      'Dateien hochladen, Geräte-Tags bearbeiten & Geräte entfernen',
+      'Live-Terminals, Port-Tunnel öffnen & Bulk-Skripte ausführen',
+      'Telemetrie, Session-Replays & Audit-Logs einsehen',
+    ],
+  },
+  operator: {
+    title: 'Operator',
+    description:
+      'Täglicher Betrieb auf freigegebenen Geräten ohne Änderungen an Benutzern, Rollen oder Flotten-Mitgliedschaft.',
+    permissions: [
+      'Interaktive Live-Terminals öffnen (aufgezeichnet)',
+      'Ephemere TCP-Port-Tunnel per CLI öffnen',
+      'Bulk-Skripte auf freigegebenen Geräten ausführen',
+      'Dateien auf Zielgeräten durchsuchen & herunterladen',
+      'Telemetrie, Session-Replays & Audit-Logs einsehen',
+    ],
+  },
+  viewer: {
+    title: 'Viewer / Auditor',
+    description:
+      'Reiner Lesezugriff für Monitoring-Dashboards, Session-Replays und Compliance-Prüfungen.',
+    permissions: [
+      'Live-Flottenstatus & Telemetrie-Charts einsehen',
+      'Vergangene Asciicast-Session-Replays abspielen',
+      'Skript-Ausführungshistorie einsehen',
+      'Sicherheits-Audit-Logs lesen',
+    ],
+  },
+};
+
 export function UsersRolesView({
   currentUserId,
   userRole,
   onToast,
 }: UsersRolesViewProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [roles, setRoles] = useState<RoleDefinition[]>([]);
   const [users, setUsers] = useState<UserRecord[]>([]);
   const [createOpen, setCreateOpen] = useState(false);
@@ -321,7 +362,7 @@ export function UsersRolesView({
                                 color: 'var(--md-on-surface-variant)',
                               }}
                             >
-                              You
+                              {t('common.you')}
                             </span>
                           )}
                         </div>
@@ -456,48 +497,57 @@ export function UsersRolesView({
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-          {roles.map((r, idx) => (
-            <div
-              key={r.role}
-              className="m3-card p-5 space-y-3.5 m3-enter"
-              style={{ animationDelay: `${idx * 50}ms` }}
-            >
-              <div className="flex items-center justify-between">
-                <span
-                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold"
-                  style={roleBadgeStyle(r.role)}
+          {roles.map((r, idx) => {
+            const localized = locale === 'de' ? ROLE_COPY_DE[r.role] : null;
+            const title = localized?.title ?? r.title;
+            const description = localized?.description ?? r.description;
+            const permissions = localized?.permissions ?? r.permissions;
+            return (
+              <div
+                key={r.role}
+                className="m3-card p-5 space-y-3.5 m3-enter"
+                style={{ animationDelay: `${idx * 50}ms` }}
+              >
+                <div className="flex items-center justify-between">
+                  <span
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold"
+                    style={roleBadgeStyle(r.role)}
+                  >
+                    {roleIcon(r.role)}
+                    {title}
+                  </span>
+                  <span
+                    className="text-[11px] font-mono uppercase"
+                    style={{ color: 'var(--md-on-surface-muted)' }}
+                  >
+                    {r.role}
+                  </span>
+                </div>
+                <p
+                  className="text-xs leading-relaxed"
+                  style={{ color: 'var(--md-on-surface-variant)' }}
                 >
-                  {roleIcon(r.role)}
-                  {r.title}
-                </span>
-                <span
-                  className="text-[11px] font-mono uppercase"
-                  style={{ color: 'var(--md-on-surface-muted)' }}
-                >
-                  {r.role}
-                </span>
+                  {description}
+                </p>
+                <ul className="space-y-2 pt-1">
+                  {permissions.map((perm) => (
+                    <li key={perm} className="flex items-start gap-2 text-xs">
+                      <span
+                        className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 mt-0.5"
+                        style={{
+                          background: 'var(--md-primary-container)',
+                          color: 'var(--md-on-primary-container)',
+                        }}
+                      >
+                        <Check className="w-2.5 h-2.5" />
+                      </span>
+                      <span>{perm}</span>
+                    </li>
+                  ))}
+                </ul>
               </div>
-              <p className="text-xs leading-relaxed" style={{ color: 'var(--md-on-surface-variant)' }}>
-                {r.description}
-              </p>
-              <ul className="space-y-2 pt-1">
-                {r.permissions.map((perm) => (
-                  <li key={perm} className="flex items-start gap-2 text-xs">
-                    <span
-                      className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 mt-0.5"
-                      style={{
-                        background: 'var(--md-primary-container)',
-                        color: 'var(--md-on-primary-container)',
-                      }}
-                    >
-                      <Check className="w-2.5 h-2.5" />
-                    </span>
-                    <span>{perm}</span>
-                  </li>
-                ))}
-              </ul>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 

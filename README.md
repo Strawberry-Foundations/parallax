@@ -129,13 +129,12 @@ irm "https://parallax.example.com/install.ps1?token=<TOKEN>" | iex
 
 ### 4. Open an Ephemeral Tunnel with `parallax-cli`
 
-Create a personal CLI API token in **My Profile → Personal CLI API Tokens**, then:
+Create a personal CLI API token in **My Profile → Personal CLI API Tokens**, then log in once (credentials are saved to `~/.config/parallax/cli.json` with `0600` permissions):
 
 ```bash
-export PARALLAX_SERVER="https://parallax.example.com"
-export PARALLAX_API_KEY="prx_pat_..."
+parallax login --server https://parallax.example.com --api-key prx_pat_...
 
-# List connected nodes
+# List connected nodes (no flags needed after login)
 parallax nodes
 
 # Forward remote PostgreSQL (5432) to local port 15432

@@ -9,6 +9,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import type { AlertRuleRecord, FiringAlert, Role, ScriptRecord, SiteSummary } from '../types';
 
 interface AlertsViewProps {
@@ -26,6 +27,9 @@ export function AlertsView({
   onOpenNode,
   onToast,
 }: AlertsViewProps) {
+  const { locale } = useI18n();
+  const isDe = locale === 'de';
+
   const [alerts, setAlerts] = useState<AlertRuleRecord[]>([]);
   const [scripts, setScripts] = useState<ScriptRecord[]>([]);
   const [includeGlobal, setIncludeGlobal] = useState(true);
@@ -46,7 +50,13 @@ export function AlertsView({
       setAlerts(a);
       setScripts(s);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to load alerts');
+      onToast(
+        err instanceof Error
+          ? err.message
+          : isDe
+            ? 'Alerts konnten nicht geladen werden'
+            : 'Failed to load alerts'
+      );
     }
   }
 
@@ -61,18 +71,23 @@ export function AlertsView({
         <div>
           <h1 className="text-3xl m3-display">Alerts & Webhooks</h1>
           <p className="text-xs mt-0.5" style={{ color: 'var(--md-on-surface-variant)' }}>
-            Schwellenwert-Überwachung für CPU, RAM, Disk und Offline-Zeiten mit Discord, Ntfy, Gotify & Webhooks.
+            {isDe
+              ? 'Schwellenwert-Überwachung für CPU, RAM, Disk und Offline-Zeiten mit Discord, Ntfy, Gotify & Webhooks.'
+              : 'Threshold monitoring for CPU, RAM, disk, and offline duration with Discord, Ntfy, Gotify & webhooks.'}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2.5">
           {activeSite && (
-            <label className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-full cursor-pointer select-none" style={{ background: 'var(--md-surface-container)' }}>
+            <label
+              className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-full cursor-pointer select-none"
+              style={{ background: 'var(--md-surface-container)' }}
+            >
               <input
                 type="checkbox"
                 checked={includeGlobal}
                 onChange={(e) => setIncludeGlobal(e.target.checked)}
               />
-              Globale Regeln anzeigen
+              {isDe ? 'Globale Regeln anzeigen' : 'Include global rules'}
             </label>
           )}
           <span
@@ -83,18 +98,18 @@ export function AlertsView({
                 : { background: 'var(--md-online-container)', color: 'var(--md-online)' }
             }
           >
-          {firingAlerts.length > 0 ? (
-            <>
-              <AlertTriangle className="w-3.5 h-3.5" />
-              {firingAlerts.length} aktiv feuernd
-            </>
-          ) : (
-            <>
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              Alle Systeme normal
-            </>
-          )}
-        </span>
+            {firingAlerts.length > 0 ? (
+              <>
+                <AlertTriangle className="w-3.5 h-3.5" />
+                {firingAlerts.length} {isDe ? 'aktiv feuernd' : 'firing'}
+              </>
+            ) : (
+              <>
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {isDe ? 'Alle Systeme normal' : 'All systems nominal'}
+              </>
+            )}
+          </span>
         </div>
       </div>
 
@@ -107,9 +122,12 @@ export function AlertsView({
             borderColor: 'var(--md-offline)',
           }}
         >
-          <div className="flex items-center gap-2 text-sm font-bold" style={{ color: 'var(--md-offline)' }}>
+          <div
+            className="flex items-center gap-2 text-sm font-bold"
+            style={{ color: 'var(--md-offline)' }}
+          >
             <AlertTriangle className="w-4 h-4" />
-            Aktive Alarme ({firingAlerts.length})
+            {isDe ? 'Aktive Alarme' : 'Firing Alerts'} ({firingAlerts.length})
           </div>
           <div className="space-y-2">
             {firingAlerts.map((a) => (
@@ -124,7 +142,10 @@ export function AlertsView({
                     <span className="opacity-40">·</span>
                     <span className="font-mono">{a.hostname}</span>
                   </div>
-                  <div className="text-xs font-mono mt-0.5" style={{ color: 'var(--md-on-surface-variant)' }}>
+                  <div
+                    className="text-xs font-mono mt-0.5"
+                    style={{ color: 'var(--md-on-surface-variant)' }}
+                  >
                     {a.message}
                   </div>
                 </div>
@@ -132,7 +153,7 @@ export function AlertsView({
                   onClick={() => onOpenNode(a.node_id)}
                   className="m3-btn-tonal px-3 py-1.5 text-xs inline-flex items-center gap-1"
                 >
-                  Gerät öffnen
+                  {isDe ? 'Gerät öffnen' : 'Open device'}
                   <ArrowUpRight className="w-3.5 h-3.5" />
                 </button>
               </div>
@@ -149,7 +170,7 @@ export function AlertsView({
               className="block text-[11px] font-semibold mb-1.5 pl-1"
               style={{ color: 'var(--md-on-surface-variant)' }}
             >
-              Regelname
+              {isDe ? 'Regelname' : 'Rule Name'}
             </label>
             <input
               value={name}
@@ -162,14 +183,14 @@ export function AlertsView({
               className="block text-[11px] font-semibold mb-1.5 pl-1"
               style={{ color: 'var(--md-on-surface-variant)' }}
             >
-              Metrik
+              {isDe ? 'Metrik' : 'Metric'}
             </label>
             <select
               value={metric}
               onChange={(e) => setMetric(e.target.value)}
               className="m3-input px-3 py-2 text-xs font-mono"
             >
-              <option value="offline">offline (Sek.)</option>
+              <option value="offline">{isDe ? 'offline (Sek.)' : 'offline (sec)'}</option>
               <option value="cpu">cpu (%)</option>
               <option value="ram">ram (%)</option>
               <option value="disk">disk (%)</option>
@@ -180,7 +201,7 @@ export function AlertsView({
               className="block text-[11px] font-semibold mb-1.5 pl-1"
               style={{ color: 'var(--md-on-surface-variant)' }}
             >
-              Schwellenwert
+              {isDe ? 'Schwellenwert' : 'Threshold'}
             </label>
             <input
               type="number"
@@ -194,7 +215,7 @@ export function AlertsView({
               className="block text-[11px] font-semibold mb-1.5 pl-1"
               style={{ color: 'var(--md-on-surface-variant)' }}
             >
-              Kanal
+              {isDe ? 'Kanal' : 'Channel'}
             </label>
             <select
               value={webhookType}
@@ -212,7 +233,9 @@ export function AlertsView({
               className="block text-[11px] font-semibold mb-1.5 pl-1"
               style={{ color: 'var(--md-on-surface-variant)' }}
             >
-              Webhook URL (optional bei Auto-Remediation)
+              {isDe
+                ? 'Webhook URL (optional bei Auto-Remediation)'
+                : 'Webhook URL (optional with auto-remediation)'}
             </label>
             <input
               value={webhookUrl}
@@ -221,13 +244,18 @@ export function AlertsView({
               className="m3-input w-full px-3 py-2 text-xs font-mono"
             />
           </div>
-          <div className="w-full pt-2 border-t flex flex-wrap items-end gap-3" style={{ borderColor: 'var(--md-outline-variant)' }}>
+          <div
+            className="w-full pt-2 border-t flex flex-wrap items-end gap-3"
+            style={{ borderColor: 'var(--md-outline-variant)' }}
+          >
             <div>
               <label
                 className="block text-[11px] font-semibold mb-1.5 pl-1"
                 style={{ color: 'var(--md-on-surface-variant)' }}
               >
-                Auto-Remediation Skript (optional)
+                {isDe
+                  ? 'Auto-Remediation Skript (optional)'
+                  : 'Auto-Remediation Script (optional)'}
               </label>
               <select
                 value={remScriptId}
@@ -239,7 +267,9 @@ export function AlertsView({
                 }}
                 className="m3-input px-3 py-2 text-xs"
               >
-                <option value="">Kein gespeichertes Skript</option>
+                <option value="">
+                  {isDe ? 'Kein gespeichertes Skript' : 'No saved script'}
+                </option>
                 {scripts.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
@@ -252,19 +282,29 @@ export function AlertsView({
                 className="block text-[11px] font-semibold mb-1.5 pl-1"
                 style={{ color: 'var(--md-on-surface-variant)' }}
               >
-                Self-Healing Shell-Befehl (wird automatisch auf dem Node ausgeführt)
+                {isDe
+                  ? 'Self-Healing Shell-Befehl (wird automatisch auf dem Node ausgeführt)'
+                  : 'Self-healing shell command (executed automatically on the node)'}
               </label>
               <input
                 value={remCommand}
                 onChange={(e) => setRemCommand(e.target.value)}
-                placeholder="z. B. docker system prune -f oder systemctl restart mediamtx"
+                placeholder={
+                  isDe
+                    ? 'z. B. docker system prune -f oder systemctl restart nginx'
+                    : 'e.g. docker system prune -f or systemctl restart nginx'
+                }
                 className="m3-input w-full px-3 py-2 text-xs font-mono"
               />
             </div>
             <button
               onClick={async () => {
                 if (!webhookUrl.trim() && !remCommand.trim()) {
-                  return onToast('Bitte Webhook-URL oder Auto-Remediation-Befehl angeben');
+                  return onToast(
+                    isDe
+                      ? 'Bitte Webhook-URL oder Auto-Remediation-Befehl angeben'
+                      : 'Please provide a webhook URL or an auto-remediation command'
+                  );
                 }
                 try {
                   await api.createAlert({
@@ -280,16 +320,22 @@ export function AlertsView({
                   setWebhookUrl('');
                   setRemScriptId('');
                   setRemCommand('');
-                  onToast('Alert-Regel erstellt.');
+                  onToast(isDe ? 'Alert-Regel erstellt.' : 'Alert rule created.');
                   refresh();
                 } catch (err) {
-                  onToast(err instanceof Error ? err.message : 'Fehler beim Erstellen');
+                  onToast(
+                    err instanceof Error
+                      ? err.message
+                      : isDe
+                        ? 'Fehler beim Erstellen'
+                        : 'Failed to create rule'
+                  );
                 }
               }}
               className="m3-btn-filled px-4 py-2 text-xs inline-flex items-center gap-1.5"
             >
               <Bell className="w-3.5 h-3.5" />
-              Regel hinzufügen
+              {isDe ? 'Regel hinzufügen' : 'Add Rule'}
             </button>
           </div>
         </div>
@@ -306,11 +352,13 @@ export function AlertsView({
             }}
           >
             <tr>
-              <th className="px-5 py-3 font-semibold">Regel</th>
-              <th className="px-5 py-3 font-semibold">Bedingung</th>
-              <th className="px-5 py-3 font-semibold">Kanal</th>
+              <th className="px-5 py-3 font-semibold">{isDe ? 'Regel' : 'Rule'}</th>
+              <th className="px-5 py-3 font-semibold">{isDe ? 'Bedingung' : 'Condition'}</th>
+              <th className="px-5 py-3 font-semibold">{isDe ? 'Kanal' : 'Channel'}</th>
               <th className="px-5 py-3 font-semibold">Status</th>
-              <th className="px-5 py-3 font-semibold text-right">Aktionen</th>
+              <th className="px-5 py-3 font-semibold text-right">
+                {isDe ? 'Aktionen' : 'Actions'}
+              </th>
             </tr>
           </thead>
           <tbody className="divide-y" style={{ borderColor: 'var(--md-outline-variant)' }}>
@@ -321,7 +369,9 @@ export function AlertsView({
                   className="px-5 py-8 text-center font-sans"
                   style={{ color: 'var(--md-on-surface-muted)' }}
                 >
-                  Noch keine Alert-Regeln konfiguriert.
+                  {isDe
+                    ? 'Noch keine Alert-Regeln konfiguriert.'
+                    : 'No alert rules configured yet.'}
                 </td>
               </tr>
             ) : (
@@ -343,7 +393,7 @@ export function AlertsView({
                               : 'var(--md-on-surface-muted)',
                           }}
                         >
-                          {r.site_id ? 'Standort' : 'Global'}
+                          {r.site_id ? (isDe ? 'Standort' : 'Site') : 'Global'}
                         </span>
                       </div>
                       {r.remediation_command && (
@@ -394,9 +444,17 @@ export function AlertsView({
                             onClick={async () => {
                               try {
                                 await api.testAlert(r.id);
-                                onToast('Test-Webhook gesendet!');
+                                onToast(
+                                  isDe ? 'Test-Webhook gesendet!' : 'Test webhook dispatched!'
+                                );
                               } catch (err) {
-                                onToast(err instanceof Error ? err.message : 'Test fehlgeschlagen');
+                                onToast(
+                                  err instanceof Error
+                                    ? err.message
+                                    : isDe
+                                      ? 'Test fehlgeschlagen'
+                                      : 'Test failed'
+                                );
                               }
                             }}
                             className="m3-btn-tonal px-3 py-1 text-xs inline-flex items-center gap-1"

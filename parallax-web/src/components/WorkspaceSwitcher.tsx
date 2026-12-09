@@ -16,16 +16,17 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import type { Role, SiteSummary } from '../types';
 
 export const SITE_ICONS: { id: string; label: string; icon: typeof Building2 }[] = [
-  { id: 'building', label: 'Kunde / Firma', icon: Building2 },
-  { id: 'server', label: 'Serverschrank', icon: Server },
+  { id: 'building', label: 'Client / Office', icon: Building2 },
+  { id: 'server', label: 'Server Rack', icon: Server },
   { id: 'home', label: 'Homelab', icon: Home },
   { id: 'laptop', label: 'Workstations', icon: Laptop },
-  { id: 'smartphone', label: 'Mobil', icon: Smartphone },
+  { id: 'smartphone', label: 'Mobile', icon: Smartphone },
   { id: 'cloud', label: 'Cloud', icon: Cloud },
-  { id: 'network', label: 'Netzwerk', icon: Network },
+  { id: 'network', label: 'Network', icon: Network },
   { id: 'cpu', label: 'Edge / Pi', icon: Cpu },
 ];
 
@@ -60,6 +61,8 @@ export function WorkspaceSwitcher({
   onSiteCreated,
   onToast,
 }: WorkspaceSwitcherProps) {
+  const { locale, t } = useI18n();
+  const isDe = locale === 'de';
   const ref = useRef<HTMLDivElement | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState('');
@@ -78,7 +81,13 @@ export function WorkspaceSwitcher({
   }, [onOpenChange]);
 
   async function handleCreateSite() {
-    if (!name.trim()) return onToast('Bitte einen Standort- oder Kundennamen eingeben.');
+    if (!name.trim()) {
+      return onToast(
+        isDe
+          ? 'Bitte einen Standort- oder Kundennamen eingeben.'
+          : 'Please enter a site or client name.'
+      );
+    }
     try {
       const created = await api.createSite({
         name: name.trim(),
@@ -91,10 +100,18 @@ export function WorkspaceSwitcher({
       setSubnetCidr('');
       setCreateOpen(false);
       onOpenChange(false);
-      onToast(`Standort „${created.name}“ erstellt.`);
+      onToast(
+        isDe ? `Standort „${created.name}“ erstellt.` : `Site "${created.name}" created.`
+      );
       onSiteCreated(created);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Standort konnte nicht erstellt werden');
+      onToast(
+        err instanceof Error
+          ? err.message
+          : isDe
+            ? 'Standort konnte nicht erstellt werden'
+            : 'Failed to create site'
+      );
     }
   }
 
@@ -106,7 +123,7 @@ export function WorkspaceSwitcher({
         style={{
           background: open ? 'var(--md-surface-container)' : 'transparent',
         }}
-        title="Workspace wechseln (⌘J)"
+        title={isDe ? 'Workspace wechseln (⌘J)' : 'Switch Workspace (⌘J)'}
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <div
@@ -116,11 +133,15 @@ export function WorkspaceSwitcher({
               color: 'var(--md-on-primary-container)',
             }}
           >
-            {activeSite ? renderSiteIcon(activeSite.icon, 'w-4 h-4') : <Sparkles className="w-4 h-4" />}
+            {activeSite ? (
+              renderSiteIcon(activeSite.icon, 'w-4 h-4')
+            ) : (
+              <Sparkles className="w-4 h-4" />
+            )}
           </div>
           <div className="min-w-0">
             <div className="text-sm font-bold tracking-tight leading-none truncate">
-              {activeSite ? activeSite.name : 'Alle Standorte'}
+              {activeSite ? activeSite.name : t('nav.allSites')}
             </div>
             <div
               className="text-[11px] font-mono mt-1 flex items-center gap-1.5"
@@ -153,7 +174,7 @@ export function WorkspaceSwitcher({
             className="px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider flex items-center justify-between"
             style={{ color: 'var(--md-on-surface-muted)' }}
           >
-            <span>Workspace / Kunde</span>
+            <span>{isDe ? 'Workspace / Kunde' : 'Workspace / Site'}</span>
             <kbd className="font-mono opacity-75">⌘J</kbd>
           </div>
 
@@ -175,7 +196,9 @@ export function WorkspaceSwitcher({
           >
             <span className="flex items-center gap-2 min-w-0">
               <Globe className="w-4 h-4 shrink-0" />
-              <span className="font-semibold truncate">Alle Standorte (Flotte)</span>
+              <span className="font-semibold truncate">
+                {isDe ? 'Alle Standorte (Flotte)' : 'All Sites (Fleet)'}
+              </span>
             </span>
             <span className="flex items-center gap-1.5 shrink-0 font-mono text-[10px]">
               <span>
@@ -248,7 +271,7 @@ export function WorkspaceSwitcher({
                 style={{ color: 'var(--md-primary)' }}
               >
                 <Plus className="w-3.5 h-3.5" />
-                Neuer Standort / Kunde
+                {isDe ? 'Neuer Standort / Kunde' : 'New Site / Client'}
               </button>
             </>
           )}
@@ -273,9 +296,13 @@ export function WorkspaceSwitcher({
           >
             <div className="flex items-center justify-between">
               <div>
-                <h2 className="text-lg font-bold tracking-tight">Neuer Standort / Kunde</h2>
+                <h2 className="text-lg font-bold tracking-tight">
+                  {isDe ? 'Neuer Standort / Kunde' : 'New Site / Client'}
+                </h2>
                 <p className="text-xs" style={{ color: 'var(--md-on-surface-variant)' }}>
-                  Erstelle einen isolierten Workspace (z. B. netyard AG, Homelab, Serverschrank).
+                  {isDe
+                    ? 'Erstelle einen isolierten Workspace (z. B. Kunde AG, Homelab, Serverschrank).'
+                    : 'Create an isolated workspace (e.g. Acme Corp, Homelab, Server Rack).'}
                 </p>
               </div>
               <button onClick={() => setCreateOpen(false)} className="m3-btn-tonal p-2">
@@ -285,44 +312,62 @@ export function WorkspaceSwitcher({
 
             <div className="space-y-3">
               <div>
-                <label className="block text-[11px] font-semibold mb-1 pl-1" style={{ color: 'var(--md-on-surface-variant)' }}>
+                <label
+                  className="block text-[11px] font-semibold mb-1 pl-1"
+                  style={{ color: 'var(--md-on-surface-variant)' }}
+                >
                   Name
                 </label>
                 <input
                   autoFocus
                   value={name}
                   onChange={(e) => setName(e.target.value)}
-                  placeholder="z. B. netyard AG oder Homelab"
+                  placeholder={isDe ? 'z. B. Kunde AG oder Homelab' : 'e.g. Acme Corp or Homelab'}
                   className="m3-input w-full px-3.5 py-2 text-xs"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold mb-1 pl-1" style={{ color: 'var(--md-on-surface-variant)' }}>
-                  Subnetz-CIDR (optional)
+                <label
+                  className="block text-[11px] font-semibold mb-1 pl-1"
+                  style={{ color: 'var(--md-on-surface-variant)' }}
+                >
+                  {isDe ? 'Subnetz-CIDR (optional)' : 'Subnet CIDR (optional)'}
                 </label>
                 <input
                   value={subnetCidr}
                   onChange={(e) => setSubnetCidr(e.target.value)}
-                  placeholder="z. B. 192.168.178.0/24 oder 10.10.20.0/24"
+                  placeholder="192.168.178.0/24"
                   className="m3-input w-full px-3.5 py-2 text-xs font-mono"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold mb-1 pl-1" style={{ color: 'var(--md-on-surface-variant)' }}>
-                  Kunden-Stammdaten / Kontakt (optional)
+                <label
+                  className="block text-[11px] font-semibold mb-1 pl-1"
+                  style={{ color: 'var(--md-on-surface-variant)' }}
+                >
+                  {isDe
+                    ? 'Kunden-Stammdaten / Kontakt (optional)'
+                    : 'Client Details / Contact (optional)'}
                 </label>
                 <input
                   value={clientInfo}
                   onChange={(e) => setClientInfo(e.target.value)}
-                  placeholder="z. B. Max Mustermann · Berlin · Telekom Glasfaser"
+                  placeholder={
+                    isDe
+                      ? 'z. B. Max Mustermann · Berlin · Glasfaser'
+                      : 'e.g. Jane Doe · Berlin · Fiber 1G'
+                  }
                   className="m3-input w-full px-3.5 py-2 text-xs"
                 />
               </div>
 
               <div>
-                <label className="block text-[11px] font-semibold mb-1.5 pl-1" style={{ color: 'var(--md-on-surface-variant)' }}>
+                <label
+                  className="block text-[11px] font-semibold mb-1.5 pl-1"
+                  style={{ color: 'var(--md-on-surface-variant)' }}
+                >
                   Icon
                 </label>
                 <div className="flex flex-wrap gap-1.5">
@@ -357,11 +402,14 @@ export function WorkspaceSwitcher({
             </div>
 
             <div className="flex justify-end gap-2 pt-2">
-              <button onClick={() => setCreateOpen(false)} className="m3-btn-tonal px-4 py-2 text-xs">
-                Abbrechen
+              <button
+                onClick={() => setCreateOpen(false)}
+                className="m3-btn-tonal px-4 py-2 text-xs"
+              >
+                {t('common.cancel')}
               </button>
               <button onClick={handleCreateSite} className="m3-btn-filled px-5 py-2 text-xs">
-                Workspace anlegen
+                {isDe ? 'Workspace anlegen' : 'Create Workspace'}
               </button>
             </div>
           </div>

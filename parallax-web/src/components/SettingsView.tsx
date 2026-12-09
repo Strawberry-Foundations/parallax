@@ -81,6 +81,7 @@ export function SettingsView({
   const [releases, setReleases] = useState<ReleasesResponse | null>(null);
   const [settings, setSettings] = useState<ServerSettings | null>(null);
   const [githubRepoDraft, setGithubRepoDraft] = useState('');
+  const [githubTokenDraft, setGithubTokenDraft] = useState('');
   const [retentionDraft, setRetentionDraft] = useState(30);
   const [syncingGithub, setSyncingGithub] = useState(false);
 
@@ -183,7 +184,11 @@ export function SettingsView({
     setSyncingGithub(true);
     try {
       await api.updateServerSettings({ github_repo: githubRepoDraft.trim() });
-      const res = await api.syncGithubReleases(githubRepoDraft.trim());
+      const res = await api.syncGithubReleases(
+        githubRepoDraft.trim(),
+        githubTokenDraft.trim() || undefined
+      );
+      setGithubTokenDraft('');
       onToast(
         isDe
           ? `GitHub-Sync erfolgreich: Release v${res.manifest.latest_version}`
@@ -362,27 +367,33 @@ export function SettingsView({
                   />
                   <span>
                     {isDe ? 'Auto-Update bei Handshake:' : 'Auto-update on handshake:'}{' '}
-                    <strong>{settings?.auto_update_agents ? 'AN' : 'AUS'}</strong>
+                    <strong>
+                      {settings?.auto_update_agents
+                        ? isDe
+                          ? 'AN'
+                          : 'ON'
+                        : isDe
+                          ? 'AUS'
+                          : 'OFF'}
+                    </strong>
                   </span>
                 </button>
               </div>
 
               {/* GitHub Sync Bar */}
               <div
-                className="p-4 rounded-2xl border flex flex-wrap items-center gap-3"
+                className="p-4 rounded-2xl border flex flex-wrap items-end gap-3"
                 style={{
                   background: 'var(--md-surface-container)',
                   borderColor: 'var(--md-outline-variant)',
                 }}
               >
-                <div className="flex-1 min-w-[220px]">
+                <div className="flex-1 min-w-[200px]">
                   <label
                     className="block text-[10px] font-bold uppercase tracking-wider mb-1"
                     style={{ color: 'var(--md-on-surface-muted)' }}
                   >
-                    {isDe
-                      ? 'GitHub Release Sync (owner/repo)'
-                      : 'GitHub Release Sync (owner/repo)'}
+                    GitHub Release Sync (owner/repo)
                   </label>
                   <input
                     value={githubRepoDraft}
@@ -392,10 +403,28 @@ export function SettingsView({
                     className="m3-input w-full px-3.5 py-2 text-xs font-mono"
                   />
                 </div>
+                <div className="flex-1 min-w-[200px]">
+                  <label
+                    className="block text-[10px] font-bold uppercase tracking-wider mb-1"
+                    style={{ color: 'var(--md-on-surface-muted)' }}
+                  >
+                    {isDe
+                      ? 'GitHub Token (optional, für private Repos)'
+                      : 'GitHub Token (optional, for private repos)'}
+                  </label>
+                  <input
+                    type="password"
+                    value={githubTokenDraft}
+                    onChange={(e) => setGithubTokenDraft(e.target.value)}
+                    placeholder="ghp_… / github_pat_…"
+                    disabled={!isAdmin}
+                    className="m3-input w-full px-3.5 py-2 text-xs font-mono"
+                  />
+                </div>
                 <button
                   onClick={handleGithubSync}
                   disabled={!isAdmin || syncingGithub}
-                  className="m3-btn-filled px-4 py-2 text-xs inline-flex items-center gap-2 mt-4 sm:mt-4 disabled:opacity-50"
+                  className="m3-btn-filled px-4 py-2 text-xs inline-flex items-center gap-2 disabled:opacity-50"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${syncingGithub ? 'animate-spin' : ''}`} />
                   <span>
@@ -517,11 +546,11 @@ export function SettingsView({
                             borderColor: 'var(--md-outline-variant)',
                           }}
                         >
-                          <th className="py-2 pr-3">Plattform</th>
+                          <th className="py-2 pr-3">{isDe ? 'Plattform' : 'Platform'}</th>
                           <th className="py-2 pr-3">Version</th>
-                          <th className="py-2 pr-3">Größe</th>
+                          <th className="py-2 pr-3">{isDe ? 'Größe' : 'Size'}</th>
                           <th className="py-2 pr-3">SHA-256</th>
-                          <th className="py-2 pr-3">Quelle</th>
+                          <th className="py-2 pr-3">{isDe ? 'Quelle' : 'Source'}</th>
                           <th className="py-2 text-right">Download</th>
                         </tr>
                       </thead>
@@ -545,7 +574,7 @@ export function SettingsView({
                                 <button
                                   onClick={() => {
                                     navigator.clipboard?.writeText(art.sha256);
-                                    onToast('SHA-256 kopiert.');
+                                    onToast(isDe ? 'SHA-256 kopiert.' : 'SHA-256 copied.');
                                   }}
                                   className="inline-flex items-center gap-1 hover:underline cursor-pointer"
                                   title={art.sha256}
@@ -699,7 +728,7 @@ export function SettingsView({
                         <button
                           onClick={() => {
                             navigator.clipboard?.writeText(linuxCmd);
-                            onToast('Linux One-Liner kopiert.');
+                            onToast(isDe ? 'Linux One-Liner kopiert.' : 'Linux one-liner copied.');
                           }}
                           className="text-left px-3 py-2 rounded-xl text-[11px] font-mono flex items-center justify-between gap-2 cursor-pointer"
                           style={{ background: 'var(--md-surface-card)' }}
@@ -710,7 +739,11 @@ export function SettingsView({
                         <button
                           onClick={() => {
                             navigator.clipboard?.writeText(winCmd);
-                            onToast('Windows PowerShell One-Liner kopiert.');
+                            onToast(
+                              isDe
+                                ? 'Windows PowerShell One-Liner kopiert.'
+                                : 'Windows PowerShell one-liner copied.'
+                            );
                           }}
                           className="text-left px-3 py-2 rounded-xl text-[11px] font-mono flex items-center justify-between gap-2 cursor-pointer"
                           style={{ background: 'var(--md-surface-card)' }}
@@ -901,9 +934,15 @@ export function SettingsView({
                       <button
                         onClick={async () => {
                           if (onlineNodeIds.length === 0)
-                            return onToast('Keine Online-Nodes verfügbar.');
+                            return onToast(
+                              isDe ? 'Keine Online-Nodes verfügbar.' : 'No online nodes available.'
+                            );
                           await api.deploySshKey(k.id, onlineNodeIds, 'add');
-                          onToast(`Key an ${onlineNodeIds.length} Node(s) verteilt.`);
+                          onToast(
+                            isDe
+                              ? `Key an ${onlineNodeIds.length} Node(s) verteilt.`
+                              : `Key pushed to ${onlineNodeIds.length} node(s).`
+                          );
                         }}
                         className="m3-btn-tonal px-3 py-1.5 text-[11px] inline-flex items-center gap-1"
                       >
@@ -1066,11 +1105,11 @@ export function SettingsView({
                       borderColor: 'var(--md-outline-variant)',
                     }}
                   >
-                    <th className="py-2 pr-3">Zeit</th>
-                    <th className="py-2 pr-3">Akteur</th>
-                    <th className="py-2 pr-3">Aktion</th>
-                    <th className="py-2 pr-3">Ziel</th>
-                    <th className="py-2">Details</th>
+                      <th className="py-2 pr-3">{isDe ? 'Zeit' : 'Time'}</th>
+                      <th className="py-2 pr-3">{isDe ? 'Akteur' : 'Actor'}</th>
+                      <th className="py-2 pr-3">{isDe ? 'Aktion' : 'Action'}</th>
+                      <th className="py-2 pr-3">{isDe ? 'Ziel' : 'Target'}</th>
+                      <th className="py-2">Details</th>
                   </tr>
                 </thead>
                 <tbody>

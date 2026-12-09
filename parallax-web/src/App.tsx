@@ -522,10 +522,16 @@ export default function App() {
     if (!activeNode) return;
     try {
       await api.updateNode(activeNode.id, { tunnel_presets: nextPresets });
-      showToast('Tunnel-Presets gespeichert.');
+      showToast(locale === 'de' ? 'Tunnel-Presets gespeichert.' : 'Tunnel presets saved.');
       refreshNodesAndMeta();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Fehler beim Speichern');
+      showToast(
+        err instanceof Error
+          ? err.message
+          : locale === 'de'
+            ? 'Fehler beim Speichern'
+            : 'Failed to save'
+      );
     }
   }
 
@@ -534,7 +540,11 @@ export default function App() {
     const l = Number(customLocalPort);
     const r = Number(customRemotePort);
     if (!l || !r || l < 1 || l > 65535 || r < 1 || r > 65535) {
-      return showToast('Bitte gültige Ports (1–65535) angeben.');
+      return showToast(
+        locale === 'de'
+          ? 'Bitte gültige Ports (1–65535) angeben.'
+          : 'Please enter valid ports (1–65535).'
+      );
     }
     const preset: TunnelPreset = {
       id: `${Date.now()}`,
@@ -552,10 +562,16 @@ export default function App() {
     if (!activeNode) return;
     try {
       await api.updateNode(activeNode.id, { notes: notesDraft });
-      showToast('Notizen / Runbook gespeichert.');
+      showToast(locale === 'de' ? 'Notizen / Runbook gespeichert.' : 'Notes / runbook saved.');
       refreshNodesAndMeta();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Fehler beim Speichern der Notizen');
+      showToast(
+        err instanceof Error
+          ? err.message
+          : locale === 'de'
+            ? 'Fehler beim Speichern der Notizen'
+            : 'Failed to save notes'
+      );
     }
   }
 
@@ -575,13 +591,30 @@ export default function App() {
   }
 
   async function handleNodePower(node: NodeSummary, action: 'reboot' | 'shutdown') {
-    const label = action === 'reboot' ? 'neu starten (Reboot)' : 'herunterfahren (Shutdown)';
-    if (!confirm(`Gerät „${node.hostname}“ wirklich ${label}?`)) return;
+    const label =
+      locale === 'de'
+        ? action === 'reboot'
+          ? 'neu starten (Reboot)'
+          : 'herunterfahren (Shutdown)'
+        : action === 'reboot'
+          ? 'reboot'
+          : 'shut down';
+    const prompt =
+      locale === 'de'
+        ? `Gerät „${node.hostname}“ wirklich ${label}?`
+        : `Really ${label} device "${node.hostname}"?`;
+    if (!confirm(prompt)) return;
     try {
       const res = await api.nodePowerAction(node.id, action);
       showToast(res.message);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : 'Power-Aktion fehlgeschlagen');
+      showToast(
+        err instanceof Error
+          ? err.message
+          : locale === 'de'
+            ? 'Power-Aktion fehlgeschlagen'
+            : 'Power action failed'
+      );
     }
   }
 
@@ -630,7 +663,13 @@ export default function App() {
     { id: 'scripts', label: t('nav.scripts'), icon: Wrench },
     { id: 'replays', label: t('nav.replays'), icon: History },
     ...(activeSite
-      ? [{ id: 'site-settings' as GlobalSection, label: 'Standort-Settings', icon: Settings }]
+      ? [
+          {
+            id: 'site-settings' as GlobalSection,
+            label: locale === 'de' ? 'Standort-Settings' : 'Site Settings',
+            icon: Settings,
+          },
+        ]
       : []),
     {
       id: 'settings',
@@ -645,7 +684,7 @@ export default function App() {
     { id: 'overview', label: t('nav.nodeOverview'), icon: Activity },
     { id: 'terminal', label: t('nav.nodeTerminal'), icon: Terminal },
     { id: 'processes', label: t('nav.nodeProcesses'), icon: Cog },
-    { id: 'containers', label: 'Container', icon: Box },
+    { id: 'containers', label: locale === 'de' ? 'Container' : 'Containers', icon: Box },
     { id: 'files', label: t('nav.nodeFiles'), icon: FolderOpen },
     { id: 'vnc', label: 'Desktop (VNC)', icon: Monitor },
     { id: 'logs', label: 'Logs', icon: ScrollText },
@@ -761,7 +800,9 @@ export default function App() {
                 className="m3-btn-tonal w-6 h-6 inline-flex items-center justify-center"
                 title={
                   activeSite
-                    ? `Gerät zu „${activeSite.name}“ hinzufügen`
+                    ? locale === 'de'
+                      ? `Gerät zu „${activeSite.name}“ hinzufügen`
+                      : `Add device to "${activeSite.name}"`
                     : t('dash.addNode')
                 }
               >
@@ -1951,7 +1992,7 @@ export default function App() {
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2 text-sm font-bold tracking-tight">
                         <FolderKanban className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
-                        Standort / Kunde
+                        {locale === 'de' ? 'Standort / Kunde' : 'Site / Client'}
                       </div>
                       {user.role === 'admin' && (
                         <button
@@ -1959,7 +2000,7 @@ export default function App() {
                           className="text-[11px] font-semibold cursor-pointer hover:underline"
                           style={{ color: 'var(--md-primary)' }}
                         >
-                          Wechseln
+                          {locale === 'de' ? 'Wechseln' : 'Switch'}
                         </button>
                       )}
                     </div>
@@ -1969,12 +2010,12 @@ export default function App() {
                       onChange={async (e) => {
                         const sid = e.target.value || null;
                         await api.updateNode(activeNode.id, { site_id: sid });
-                        showToast('Standort aktualisiert.');
+                        showToast(locale === 'de' ? 'Standort aktualisiert.' : 'Site updated.');
                         refreshNodesAndMeta();
                       }}
                       className="m3-input w-full px-3.5 py-2 text-xs disabled:opacity-60"
                     >
-                      <option value="">Ohne Standort</option>
+                      <option value="">{locale === 'de' ? 'Ohne Standort' : 'No site'}</option>
                       {sites.map((s) => (
                         <option key={s.id} value={s.id}>
                           {s.name}

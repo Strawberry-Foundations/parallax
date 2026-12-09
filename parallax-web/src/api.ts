@@ -550,12 +550,12 @@ export const api = {
         body: binary,
       }
     ),
-  syncGithubReleases: (repo?: string) =>
+  syncGithubReleases: (repo?: string, token?: string) =>
     request<{ status: string; repo: string; manifest: ReleaseManifest }>(
       '/api/v1/releases/sync-github',
       {
         method: 'POST',
-        body: JSON.stringify({ repo: repo || null }),
+        body: JSON.stringify({ repo: repo || null, token: token || null }),
       }
     ),
   getServerSettings: () => request<ServerSettings>('/api/v1/settings'),

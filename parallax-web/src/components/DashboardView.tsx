@@ -104,7 +104,8 @@ export function DashboardView({
   onRefreshNodes,
   onToast,
 }: DashboardViewProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const isDe = locale === 'de';
   const [recordings, setRecordings] = useState<TerminalSessionSummary[]>([]);
   const [audit, setAudit] = useState<AuditLogRecord[]>([]);
   const [viewMode, setViewMode] = useState<'cards' | 'table'>(() =>
@@ -430,7 +431,9 @@ export function DashboardView({
           <p className="text-xs leading-relaxed" style={{ color: 'var(--md-on-surface-variant)' }}>
             {activeSite
               ? activeSite.client_info ||
-                `Isolierter Standort-Workspace · ${onlineNodes.length}/${scopedNodes.length} Geräte online`
+                (isDe
+                  ? `Isolierter Standort-Workspace · ${onlineNodes.length}/${scopedNodes.length} Geräte online`
+                  : `Isolated Site Workspace · ${onlineNodes.length}/${scopedNodes.length} devices online`)
               : t('dash.subtitle')}
           </p>
         </div>
@@ -442,7 +445,11 @@ export function DashboardView({
               className="m3-btn-filled px-4 py-2.5 text-xs inline-flex items-center gap-1.5"
             >
               <Plus className="w-4 h-4" />
-              {activeSite ? 'Gerät zu diesem Standort hinzufügen' : t('dash.addNode')}
+              {activeSite
+                ? isDe
+                  ? 'Gerät zu diesem Standort hinzufügen'
+                  : 'Add device to this site'
+                : t('dash.addNode')}
             </button>
           )}
           <button
@@ -456,10 +463,14 @@ export function DashboardView({
             <button
               onClick={onOpenSiteSettings}
               className="m3-btn-tonal px-3.5 py-2.5 text-xs inline-flex items-center gap-1.5"
-              title="Standort-Einstellungen, Subnetz, Gateway & Runbook"
+              title={
+                isDe
+                  ? 'Standort-Einstellungen, Subnetz, Gateway & Runbook'
+                  : 'Site settings, subnet, gateway & runbook'
+              }
             >
               <Settings className="w-4 h-4" />
-              Settings
+              {isDe ? 'Einstellungen' : 'Settings'}
             </button>
           )}
         </div>
@@ -579,14 +590,14 @@ export function DashboardView({
           <div className="flex items-center justify-between gap-2">
             <div className="text-xs font-bold flex items-center gap-2">
               <BookOpen className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
-              Standort-Runbook · {activeSite.name}
+              {isDe ? 'Standort-Runbook' : 'Site Runbook'} · {activeSite.name}
             </div>
             {user.role === 'admin' && (
               <button
                 onClick={onOpenSiteSettings}
                 className="m3-btn-tonal px-2.5 py-1 text-[11px]"
               >
-                Bearbeiten
+                {t('common.edit')}
               </button>
             )}
           </div>
@@ -608,7 +619,7 @@ export function DashboardView({
           <div className="flex items-center justify-between px-1">
             <h2 className="text-base font-bold tracking-tight flex items-center gap-2">
               <Globe className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
-              Standorte & Kunden
+              {isDe ? 'Standorte & Kunden' : 'Sites & Clients'}
               <span className="text-xs font-mono opacity-60">({sites.length})</span>
             </h2>
           </div>
@@ -755,7 +766,7 @@ export function DashboardView({
             style={{ background: 'var(--md-primary-container)' }}
           >
             <div className="text-xs font-bold" style={{ color: 'var(--md-on-primary-container)' }}>
-              {selectedIds.length} Gerät(e) ausgewählt
+              {selectedIds.length} {isDe ? 'Gerät(e) ausgewählt' : 'device(s) selected'}
             </div>
             <div className="flex flex-wrap items-center gap-2">
               {user.role !== 'viewer' && (
@@ -764,23 +775,34 @@ export function DashboardView({
                   className="m3-btn-filled px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5"
                 >
                   <Wrench className="w-3.5 h-3.5" />
-                  Bulk-Skript
+                  {t('dash.runScript')}
                 </button>
               )}
               {user.role === 'admin' && (
                 <>
                   <button
                     onClick={async () => {
-                      if (!confirm(`OS-Updates auf ${selectedIds.length} Gerät(en) installieren?`)) return;
-                      onToast(`Starte OS-Updates auf ${selectedIds.length} Gerät(en)…`);
+                      if (
+                        !confirm(
+                          isDe
+                            ? `OS-Updates auf ${selectedIds.length} Gerät(en) installieren?`
+                            : `Install OS updates on ${selectedIds.length} device(s)?`
+                        )
+                      )
+                        return;
+                      onToast(
+                        isDe
+                          ? `Starte OS-Updates auf ${selectedIds.length} Gerät(en)…`
+                          : `Starting OS updates on ${selectedIds.length} device(s)…`
+                      );
                       await Promise.allSettled(selectedIds.map((id) => api.installNodeUpdates(id)));
-                      onToast('OS-Updates abgeschlossen.');
+                      onToast(isDe ? 'OS-Updates abgeschlossen.' : 'OS updates finished.');
                       onRefreshNodes();
                     }}
                     className="m3-btn-tonal px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    OS-Updates
+                    OS Updates
                   </button>
                   <select
                     defaultValue="__placeholder__"
@@ -793,9 +815,9 @@ export function DashboardView({
                     className="m3-input px-3 py-1.5 text-xs"
                   >
                     <option value="__placeholder__" disabled>
-                      Standort zuweisen…
+                      {isDe ? 'Standort zuweisen…' : 'Assign site…'}
                     </option>
-                    <option value="">Ohne Standort</option>
+                    <option value="">{isDe ? 'Ohne Standort' : 'No site'}</option>
                     {sites.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.name}
@@ -1175,14 +1197,18 @@ export function DashboardView({
                       }
                     />
                   </th>
-                  <th className="px-3.5 py-3 font-semibold">Gerät / Site</th>
+                  <th className="px-3.5 py-3 font-semibold">
+                    {isDe ? 'Gerät / Site' : 'Device / Site'}
+                  </th>
                   <th className="px-3.5 py-3 font-semibold">Status</th>
                   <th className="px-3.5 py-3 font-semibold">CPU</th>
                   <th className="px-3.5 py-3 font-semibold">RAM</th>
                   <th className="px-3.5 py-3 font-semibold">Disk /</th>
-                  <th className="px-3.5 py-3 font-semibold">Netzwerk</th>
+                  <th className="px-3.5 py-3 font-semibold">{isDe ? 'Netzwerk' : 'Network'}</th>
                   <th className="px-3.5 py-3 font-semibold">Uptime / Load</th>
-                  <th className="px-3.5 py-3 font-semibold text-right">Aktionen</th>
+                  <th className="px-3.5 py-3 font-semibold text-right">
+                    {isDe ? 'Aktionen' : 'Actions'}
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y" style={{ borderColor: 'var(--md-outline-variant)' }}>

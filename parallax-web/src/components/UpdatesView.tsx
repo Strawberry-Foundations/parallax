@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { CheckCircle2, DownloadCloud, AlertCircle } from 'lucide-react';
 import { api } from '../api';
+import { useI18n } from '../i18n';
 import type { NodeSummary, Role } from '../types';
 
 interface UpdatesViewProps {
@@ -16,6 +17,9 @@ export function UpdatesView({
   userRole,
   onToast,
 }: UpdatesViewProps) {
+  const { locale } = useI18n();
+  const isDe = locale === 'de';
+
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [updVersion, setUpdVersion] = useState(serverVersion || '0.1.0');
   const [updUrl, setUpdUrl] = useState('');
@@ -34,9 +38,15 @@ export function UpdatesView({
   }
 
   async function runRollout(targetIds: string[]) {
-    if (targetIds.length === 0) return onToast('Keine Online-Geräte ausgewählt.');
+    if (targetIds.length === 0) {
+      return onToast(isDe ? 'Keine Online-Geräte ausgewählt.' : 'No online devices selected.');
+    }
     if (!updUrl.trim() || updSha.trim().length !== 64) {
-      return onToast('Bitte gültige Download-URL und 64-stelligen SHA-256 Hash angeben.');
+      return onToast(
+        isDe
+          ? 'Bitte gültige Download-URL und 64-stelligen SHA-256 Hash angeben.'
+          : 'Please provide a valid download URL and 64-char SHA-256 hash.'
+      );
     }
     setDispatching(true);
     try {
@@ -46,9 +56,19 @@ export function UpdatesView({
         updSha.trim(),
         updVersion.trim()
       );
-      onToast(`Update v${updVersion} an ${res.dispatched.length} Agent(s) gesendet.`);
+      onToast(
+        isDe
+          ? `Update v${updVersion} an ${res.dispatched.length} Agent(s) gesendet.`
+          : `Dispatched update v${updVersion} to ${res.dispatched.length} agent(s).`
+      );
     } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Update-Rollout fehlgeschlagen');
+      onToast(
+        err instanceof Error
+          ? err.message
+          : isDe
+            ? 'Update-Rollout fehlgeschlagen'
+            : 'Update rollout failed'
+      );
     } finally {
       setDispatching(false);
     }
@@ -58,13 +78,18 @@ export function UpdatesView({
     <div className="max-w-6xl space-y-5">
       <div className="px-1 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-3xl m3-display">Agent-Releases & Updates</h1>
+          <h1 className="text-3xl m3-display">
+            {isDe ? 'Agent-Releases & Updates' : 'Agent Releases & Updates'}
+          </h1>
           <p className="text-xs mt-0.5" style={{ color: 'var(--md-on-surface-variant)' }}>
-            Server-Version:{' '}
+            {isDe ? 'Server-Version:' : 'Server version:'}{' '}
             <code className="font-mono font-bold" style={{ color: 'var(--md-primary)' }}>
               v{serverVersion}
             </code>{' '}
-            · Signierte SHA-256 Self-Updates mit automatischem Watchdog-Rollback.
+            ·{' '}
+            {isDe
+              ? 'Signierte SHA-256 Self-Updates mit automatischem Watchdog-Rollback.'
+              : 'SHA-256 verified self-updates with automatic watchdog rollback.'}
           </p>
         </div>
         <span
@@ -78,12 +103,12 @@ export function UpdatesView({
           {outdatedNodes.length > 0 ? (
             <>
               <AlertCircle className="w-3.5 h-3.5" />
-              {outdatedNodes.length} Agent(s) veraltet
+              {outdatedNodes.length} {isDe ? 'Agent(s) veraltet' : 'agent(s) outdated'}
             </>
           ) : (
             <>
               <CheckCircle2 className="w-3.5 h-3.5" />
-              Alle Online-Agents aktuell
+              {isDe ? 'Alle Online-Agents aktuell' : 'All online agents up to date'}
             </>
           )}
         </span>
@@ -94,13 +119,13 @@ export function UpdatesView({
         <div className="m3-card p-5 space-y-4">
           <div className="flex items-center gap-2 text-sm font-bold">
             <DownloadCloud className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
-            Self-Update Rollout konfigurieren
+            {isDe ? 'Self-Update Rollout konfigurieren' : 'Configure Self-Update Rollout'}
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <input
               value={updVersion}
               onChange={(e) => setUpdVersion(e.target.value)}
-              placeholder="Zielversion (z. B. 0.2.0)"
+              placeholder={isDe ? 'Zielversion (z. B. 0.2.0)' : 'Target version (e.g. 0.2.0)'}
               className="m3-input px-3.5 py-2 text-xs font-mono"
             />
             <input
@@ -113,16 +138,25 @@ export function UpdatesView({
           <input
             value={updSha}
             onChange={(e) => setUpdSha(e.target.value)}
-            placeholder="Erwarteter 64-Zeichen SHA-256 Hex-Digest"
+            placeholder={
+              isDe
+                ? 'Erwarteter 64-Zeichen SHA-256 Hex-Digest'
+                : 'Expected 64-character SHA-256 hex digest'
+            }
             className="m3-input w-full px-3.5 py-2 text-xs font-mono"
           />
           <div className="flex flex-wrap items-center gap-2.5">
             <button
-              disabled={dispatching || selectedIds.length === 0 || !updUrl.trim() || updSha.trim().length !== 64}
+              disabled={
+                dispatching ||
+                selectedIds.length === 0 ||
+                !updUrl.trim() ||
+                updSha.trim().length !== 64
+              }
               onClick={() => runRollout(selectedIds)}
               className="m3-btn-filled px-4 py-2 text-xs"
             >
-              Ausgewählte updaten ({selectedIds.length})
+              {isDe ? 'Ausgewählte updaten' : 'Update selected'} ({selectedIds.length})
             </button>
             {outdatedNodes.length > 0 && (
               <button
@@ -130,15 +164,20 @@ export function UpdatesView({
                 onClick={() => runRollout(outdatedNodes.map((n) => n.id))}
                 className="m3-btn-tonal px-4 py-2 text-xs"
               >
-                Alle veralteten updaten ({outdatedNodes.length})
+                {isDe ? 'Alle veralteten updaten' : 'Update all outdated'} ({outdatedNodes.length})
               </button>
             )}
             <button
-              disabled={dispatching || onlineNodes.length === 0 || !updUrl.trim() || updSha.trim().length !== 64}
+              disabled={
+                dispatching ||
+                onlineNodes.length === 0 ||
+                !updUrl.trim() ||
+                updSha.trim().length !== 64
+              }
               onClick={() => runRollout(onlineNodes.map((n) => n.id))}
               className="m3-btn-outlined px-4 py-2 text-xs"
             >
-              Alle Online-Agents ({onlineNodes.length})
+              {isDe ? 'Alle Online-Agents' : 'All online agents'} ({onlineNodes.length})
             </button>
           </div>
         </div>
@@ -164,9 +203,13 @@ export function UpdatesView({
                   }
                 />
               </th>
-              <th className="px-4 py-3 font-semibold">Gerät</th>
-              <th className="px-4 py-3 font-semibold">Architektur / OS</th>
-              <th className="px-4 py-3 font-semibold">Agent-Version</th>
+              <th className="px-4 py-3 font-semibold">{isDe ? 'Gerät' : 'Device'}</th>
+              <th className="px-4 py-3 font-semibold">
+                {isDe ? 'Architektur / OS' : 'Architecture / OS'}
+              </th>
+              <th className="px-4 py-3 font-semibold">
+                {isDe ? 'Agent-Version' : 'Agent Version'}
+              </th>
               <th className="px-4 py-3 font-semibold">Status</th>
             </tr>
           </thead>
@@ -210,7 +253,9 @@ export function UpdatesView({
                           color: 'var(--md-warn)',
                         }}
                       >
-                        UPDATE VERFÜGBAR (v{serverVersion})
+                        {isDe
+                          ? `UPDATE VERFÜGBAR (v${serverVersion})`
+                          : `UPDATE AVAILABLE (v${serverVersion})`}
                       </span>
                     ) : (
                       <span
@@ -220,7 +265,7 @@ export function UpdatesView({
                           color: 'var(--md-online)',
                         }}
                       >
-                        AKTUELL
+                        {isDe ? 'AKTUELL' : 'UP TO DATE'}
                       </span>
                     )}
                   </td>

@@ -651,7 +651,7 @@ export function ProfileView({
                 </button>
               </div>
               <div className="text-[10px] font-mono opacity-80 break-all">
-                export PARALLAX_TOKEN=&quot;{createdToken}&quot; &amp;&amp; parallax --server {publicUrl} tunnel ...
+                parallax login --server {publicUrl} --api-key {createdToken}
               </div>
             </div>
           )}

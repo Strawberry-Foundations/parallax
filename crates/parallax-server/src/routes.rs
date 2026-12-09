@@ -81,7 +81,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/auth/2fa/disable", post(totp_disable))
         // Self-hosted Agent Releases, Settings & Backup
         .route("/api/v1/releases", get(get_releases))
-        .route("/api/v1/releases/upload", post(upload_release_artifact))
+        .route(
+            "/api/v1/releases/upload",
+            post(upload_release_artifact)
+                .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)),
+        )
         .route("/api/v1/releases/sync-github", post(sync_github_releases))
         .route(
             "/api/v1/settings",
@@ -200,7 +204,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/nodes/{node_id}/files/upload",
-            post(upload_node_file),
+            post(upload_node_file)
+                .layer(axum::extract::DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
         .route(
             "/api/v1/enrollment-tokens",
@@ -3578,6 +3583,7 @@ async fn upload_release_artifact(
         &query.arch,
         &query.version,
         &body,
+        if deploy_ok { "ci-upload" } else { "manual-upload" },
     )
     .await
     {
@@ -3592,7 +3598,16 @@ async fn upload_release_artifact(
                 &format!("v{} sha256={}", art.version, &art.sha256[..16]),
             )
             .await;
-            (StatusCode::CREATED, Json(art)).into_response()
+            let manifest = releases::load_manifest(&state.releases_dir).await;
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({
+                    "status": "ok",
+                    "artifact": art,
+                    "manifest": manifest,
+                })),
+            )
+                .into_response()
         }
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -3618,11 +3633,7 @@ async fn sync_github_releases(
         return resp;
     }
 
-    let repo = match req
-        .repo
-        .filter(|r| !r.trim().is_empty())
-        .or_else(|| None)
-    {
+    let repo = match req.repo.filter(|r| !r.trim().is_empty()) {
         Some(r) => {
             let _ = db::set_setting(&state.db, "github_repo", r.trim()).await;
             r
@@ -3639,7 +3650,18 @@ async fn sync_github_releases(
         },
     };
 
-    match releases::sync_from_github(&state.releases_dir, &repo, req.token.as_deref()).await {
+    let effective_token = match req.token.filter(|t| !t.trim().is_empty()) {
+        Some(t) => {
+            let _ = db::set_setting(&state.db, "github_token", t.trim()).await;
+            Some(t)
+        }
+        None => match db::get_setting(&state.db, "github_token").await {
+            Some(t) if !t.trim().is_empty() => Some(t),
+            _ => std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.trim().is_empty()),
+        },
+    };
+
+    match releases::sync_from_github(&state.releases_dir, &repo, effective_token.as_deref()).await {
         Ok(manifest) => {
             db::write_audit_log(
                 &state.db,
@@ -3655,7 +3677,12 @@ async fn sync_github_releases(
                 ),
             )
             .await;
-            Json(manifest).into_response()
+            Json(serde_json::json!({
+                "status": "ok",
+                "repo": repo,
+                "manifest": manifest,
+            }))
+            .into_response()
         }
         Err(err) => (
             StatusCode::BAD_GATEWAY,
