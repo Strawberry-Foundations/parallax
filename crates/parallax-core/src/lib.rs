@@ -13,7 +13,8 @@ pub use framing::{
 pub use protocol::{
     ContainerInfo, ControlMessage, DiscoveredHost, DiskPartitionInfo, EnrollRequest,
     EnrollResponse, FileEntry, FileRequest, FileResponse, HostDetails, NetInterfaceInfo,
-    NodeSummary, ProcessInfo, PtyResize, ScriptRecord, ScriptRunRecord, SiteSummary, StreamKind,
+    NodeSummary, ProcessInfo, PtyResize, ScriptEnvVar, ScriptRecord, ScriptRunRecord, SiteSummary,
+    StreamKind,
     StreamOpenAck, StreamOpenHeader, SystemdUnitInfo, TelemetryPayload, TerminalSessionSummary,
     TunnelPreset, TunnelRequest,
 };

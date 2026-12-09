@@ -1,5 +1,6 @@
 mod alerts;
 mod auth;
+mod checks;
 mod db;
 mod netdev;
 mod ratelimit;
@@ -143,6 +144,7 @@ async fn main() -> anyhow::Result<()> {
     alerts::spawn_alert_evaluator(state.clone());
     netdev::spawn_network_device_poller(state.clone());
     scheduler::spawn_cron_scheduler(state.clone());
+    checks::spawn_check_worker(state.clone());
     retention::spawn_retention_worker(pool, args.retention_days);
     let app = routes::router(state);
 

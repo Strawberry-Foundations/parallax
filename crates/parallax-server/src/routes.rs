@@ -195,8 +195,21 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/v1/recordings/{session_id}/cast", get(get_recording_cast))
         .route("/api/v1/scripts", get(get_scripts).post(post_script))
+        .route(
+            "/api/v1/scripts/{script_id}",
+            patch(patch_script).delete(remove_script),
+        )
         .route("/api/v1/scripts/runs", get(get_script_runs))
         .route("/api/v1/scripts/run", post(run_bulk_script))
+        .route("/api/v1/queue", get(get_pending_queue))
+        .route("/api/v1/queue/{task_id}", delete(remove_pending_task))
+        .route("/api/v1/checks", get(get_checks).post(post_check))
+        .route(
+            "/api/v1/checks/{check_id}",
+            patch(patch_check).delete(remove_check),
+        )
+        .route("/api/v1/checks/{check_id}/run", post(trigger_check_now))
+        .route("/api/v1/nodes/{node_id}/checks", get(get_node_checks))
         .route("/api/v1/nodes/{node_id}/files", get(list_node_files))
         .route(
             "/api/v1/nodes/{node_id}/files/download",
@@ -1012,6 +1025,14 @@ async fn handle_agent_socket(
                                     break;
                                 }
 
+                                // Drain any queued offline tasks ("Run when back online") for this node.
+                                {
+                                    let st_q = state.clone();
+                                    tokio::spawn(async move {
+                                        crate::scheduler::drain_pending_tasks_for_node(&st_q, node_id).await;
+                                    });
+                                }
+
                                 // Auto-Update Policy: if enabled and this agent's version differs from
                                 // the server's hosted release for its (os, arch), push an automatic update.
                                 if db::get_bool_setting(&state.db, "auto_update_agents", false).await {
@@ -1096,6 +1117,7 @@ async fn handle_agent_socket(
                                 stdout,
                                 stderr,
                                 exit_code,
+                                duration_ms,
                             } => {
                                 info!(node_id = %node_id, run_id = %run_id, exit_code, "received ScriptResult");
                                 if let Some(tx) = state.pending_scripts.write().await.remove(&run_id) {
@@ -1103,10 +1125,16 @@ async fn handle_agent_socket(
                                         stdout,
                                         stderr,
                                         exit_code,
+                                        duration_ms,
                                     });
                                 } else {
                                     let _ = db::finish_script_run(
-                                        &state.db, run_id, exit_code, &stdout, &stderr,
+                                        &state.db,
+                                        run_id,
+                                        exit_code,
+                                        &stdout,
+                                        &stderr,
+                                        duration_ms,
                                     )
                                     .await;
                                 }
@@ -1696,6 +1724,16 @@ struct CreateScriptRequest {
     #[serde(default)]
     description: String,
     content: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    shell: String,
+    #[serde(default)]
+    default_args: Vec<String>,
+    #[serde(default)]
+    env_vars: Vec<parallax_core::ScriptEnvVar>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
 }
 
 async fn get_scripts(user: AuthUser, State(state): State<AppState>) -> Response {
@@ -1717,7 +1755,20 @@ async fn post_script(
     if let Err(resp) = user.require(Role::Admin) {
         return resp;
     }
-    match db::create_script(&state.db, &req.name, &req.description, &req.content).await {
+    match db::create_script(
+        &state.db,
+        &req.name,
+        &req.description,
+        &req.content,
+        &req.category,
+        &req.shell,
+        &req.default_args,
+        &req.env_vars,
+        req.timeout_secs.unwrap_or(60),
+        false,
+    )
+    .await
+    {
         Ok(record) => {
             db::write_audit_log(
                 &state.db,
@@ -1731,6 +1782,50 @@ async fn post_script(
             .await;
             (StatusCode::CREATED, Json(record)).into_response()
         }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn patch_script(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(script_id): Path<Uuid>,
+    Json(req): Json<CreateScriptRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::update_script(
+        &state.db,
+        script_id,
+        &req.name,
+        &req.description,
+        &req.content,
+        if req.category.trim().is_empty() { "general" } else { req.category.trim() },
+        if req.shell.trim().is_empty() { "bash" } else { req.shell.trim() },
+        &req.default_args,
+        &req.env_vars,
+        req.timeout_secs.unwrap_or(60),
+    )
+    .await
+    {
+        Ok(true) => Json(serde_json::json!({ "status": "updated" })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn remove_script(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(script_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::delete_script(&state.db, script_id).await {
+        Ok(true) => Json(serde_json::json!({ "status": "deleted" })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -1751,6 +1846,14 @@ struct BulkScriptRunRequest {
     command: String,
     script_id: Option<Uuid>,
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    shell: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env_vars: Vec<parallax_core::ScriptEnvVar>,
+    #[serde(default)]
+    queue_offline: bool,
 }
 
 async fn run_bulk_script(
@@ -1774,27 +1877,93 @@ async fn run_bulk_script(
     )
     .await;
 
-    let timeout_duration = Duration::from_secs(req.timeout_secs.unwrap_or(30).clamp(1, 300));
+    let linked_script = if let Some(sid) = req.script_id {
+        db::get_script(&state.db, sid).await.ok().flatten()
+    } else {
+        None
+    };
+
+    let effective_shell = req
+        .shell
+        .clone()
+        .or_else(|| linked_script.as_ref().map(|s| s.shell.clone()))
+        .unwrap_or_else(|| "bash".to_string());
+    let effective_args = if !req.args.is_empty() {
+        req.args.clone()
+    } else {
+        linked_script
+            .as_ref()
+            .map(|s| s.default_args.clone())
+            .unwrap_or_default()
+    };
+    let effective_env = if !req.env_vars.is_empty() {
+        req.env_vars.clone()
+    } else {
+        linked_script
+            .as_ref()
+            .map(|s| s.env_vars.clone())
+            .unwrap_or_default()
+    };
+    let timeout_secs = req
+        .timeout_secs
+        .or_else(|| linked_script.as_ref().map(|s| s.timeout_secs))
+        .unwrap_or(60)
+        .clamp(5, 3600);
+    let timeout_duration = Duration::from_secs(timeout_secs);
+    let queue_offline = req.queue_offline;
+
     let mut handles = Vec::new();
 
     for node_id in req.node_ids {
         let state = state.clone();
         let command = req.command.clone();
         let script_id = req.script_id;
+        let shell = effective_shell.clone();
+        let args = effective_args.clone();
+        let env_vars = effective_env.clone();
 
         handles.push(tokio::spawn(async move {
             let run_id = Uuid::new_v4();
-            let started_at =
-                db::insert_script_run(&state.db, run_id, script_id, node_id, &command)
-                    .await
-                    .unwrap_or_default();
-
             let agent = state.agents.read().await.get(&node_id).cloned();
             let Some(agent) = agent else {
+                if queue_offline {
+                    let _ = db::enqueue_pending_task(
+                        &state.db,
+                        node_id,
+                        script_id,
+                        None,
+                        "Manual Bulk Run",
+                        &command,
+                        &shell,
+                        &args,
+                        &env_vars,
+                        timeout_secs,
+                    )
+                    .await;
+                    let now = chrono::Utc::now().to_rfc3339();
+                    return ScriptRunRecord {
+                        id: run_id,
+                        script_id,
+                        node_id,
+                        command,
+                        exit_code: None,
+                        stdout: "Queued for execution when node reconnects.".to_string(),
+                        stderr: String::new(),
+                        started_at: now,
+                        ended_at: None,
+                        duration_ms: None,
+                        status: "queued".to_string(),
+                    };
+                }
+                let started_at =
+                    db::insert_script_run(&state.db, run_id, script_id, node_id, &command)
+                        .await
+                        .unwrap_or_default();
                 let stderr = "node is offline".to_string();
-                let ended_at = db::finish_script_run(&state.db, run_id, -1, "", &stderr)
-                    .await
-                    .ok();
+                let ended_at =
+                    db::finish_script_run(&state.db, run_id, -1, "", &stderr, None)
+                        .await
+                        .ok();
                 return ScriptRunRecord {
                     id: run_id,
                     script_id,
@@ -1805,8 +1974,15 @@ async fn run_bulk_script(
                     stderr,
                     started_at,
                     ended_at,
+                    duration_ms: None,
+                    status: "failed".to_string(),
                 };
             };
+
+            let started_at =
+                db::insert_script_run(&state.db, run_id, script_id, node_id, &command)
+                    .await
+                    .unwrap_or_default();
 
             let (tx, rx) = oneshot::channel();
             state.pending_scripts.write().await.insert(run_id, tx);
@@ -1816,15 +1992,20 @@ async fn run_bulk_script(
                 .send(ControlMessage::RunScript {
                     run_id,
                     command: command.clone(),
+                    shell: Some(shell),
+                    args,
+                    env_vars,
+                    timeout_secs: Some(timeout_secs),
                 })
                 .await
                 .is_err()
             {
                 state.pending_scripts.write().await.remove(&run_id);
                 let stderr = "failed to send command to agent".to_string();
-                let ended_at = db::finish_script_run(&state.db, run_id, -1, "", &stderr)
-                    .await
-                    .ok();
+                let ended_at =
+                    db::finish_script_run(&state.db, run_id, -1, "", &stderr, None)
+                        .await
+                        .ok();
                 return ScriptRunRecord {
                     id: run_id,
                     script_id,
@@ -1835,25 +2016,26 @@ async fn run_bulk_script(
                     stderr,
                     started_at,
                     ended_at,
+                    duration_ms: None,
+                    status: "failed".to_string(),
                 };
             }
 
-            let outcome = match timeout(timeout_duration, rx).await {
+            let outcome = match timeout(timeout_duration + Duration::from_secs(5), rx).await {
                 Ok(Ok(outcome)) => outcome,
                 Ok(Err(_)) => ScriptRunOutcome {
                     stdout: String::new(),
                     stderr: "agent disconnected during script execution".to_string(),
                     exit_code: -1,
+                    duration_ms: None,
                 },
                 Err(_) => {
                     state.pending_scripts.write().await.remove(&run_id);
                     ScriptRunOutcome {
                         stdout: String::new(),
-                        stderr: format!(
-                            "script execution timed out after {}s",
-                            timeout_duration.as_secs()
-                        ),
+                        stderr: format!("script execution timed out after {timeout_secs}s"),
                         exit_code: 124,
+                        duration_ms: Some(timeout_secs * 1000),
                     }
                 }
             };
@@ -1864,9 +2046,19 @@ async fn run_bulk_script(
                 outcome.exit_code,
                 &outcome.stdout,
                 &outcome.stderr,
+                outcome.duration_ms,
             )
             .await
             .ok();
+
+            let status = if outcome.exit_code == 0 {
+                "completed"
+            } else if outcome.exit_code == 124 {
+                "timeout"
+            } else {
+                "failed"
+            }
+            .to_string();
 
             ScriptRunRecord {
                 id: run_id,
@@ -1878,6 +2070,8 @@ async fn run_bulk_script(
                 stderr: outcome.stderr,
                 started_at,
                 ended_at,
+                duration_ms: outcome.duration_ms.map(|d| d as i64),
+                status,
             }
         }));
     }
@@ -2931,6 +3125,10 @@ async fn deploy_ssh_key(
             command,
             script_id: None,
             timeout_secs: Some(15),
+            shell: Some("bash".to_string()),
+            args: Vec::new(),
+            env_vars: Vec::new(),
+            queue_offline: false,
         }),
     )
     .await
@@ -3616,6 +3814,7 @@ async fn upload_release_artifact(
             .into_response(),
     }
 }
+
 
 #[derive(Deserialize)]
 struct SyncGitHubRequest {
@@ -4868,6 +5067,7 @@ async fn set_network_device_port(
     }
 }
 
+
 // ---------------------------------------------------------------------------
 // OS Patch Management, Docker/Podman Containers, Subnet Discovery & Cron Jobs
 // ---------------------------------------------------------------------------
@@ -5223,6 +5423,10 @@ async fn get_scheduled_jobs(user: AuthUser, State(state): State<AppState>) -> Re
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Deserialize)]
 struct CreateScheduledJobRequest {
     name: String,
@@ -5234,6 +5438,16 @@ struct CreateScheduledJobRequest {
     target_tags: Vec<String>,
     #[serde(default)]
     target_node_ids: Vec<String>,
+    #[serde(default)]
+    site_id: Option<Uuid>,
+    #[serde(default = "default_true")]
+    run_if_offline: bool,
+    #[serde(default)]
+    schedule_kind: String,
+    #[serde(default)]
+    shell: String,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
 }
 
 async fn post_scheduled_job(
@@ -5267,6 +5481,11 @@ async fn post_scheduled_job(
         req.script_id,
         &req.target_tags,
         &req.target_node_ids,
+        req.site_id,
+        req.run_if_offline,
+        &req.schedule_kind,
+        &req.shell,
+        req.timeout_secs.unwrap_or(120),
     )
     .await
     {
@@ -5372,5 +5591,194 @@ async fn reboot_network_device(
             Json(serde_json::json!({ "error": err.to_string() })),
         )
             .into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pending Offline Queue ("Run when back online")
+// ---------------------------------------------------------------------------
+
+async fn get_pending_queue(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::list_pending_tasks(&state.db).await {
+        Ok(tasks) => Json(tasks).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn remove_pending_task(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(task_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    match db::cancel_pending_task(&state.db, task_id).await {
+        Ok(true) => Json(serde_json::json!({ "status": "cancelled" })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tactical RMM Discrete Monitoring Checks (Service / Disk / Port / Script)
+// ---------------------------------------------------------------------------
+
+async fn get_checks(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::list_checks(&state.db).await {
+        Ok(checks) => Json(checks).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateCheckRequest {
+    name: String,
+    check_type: String,
+    #[serde(default)]
+    node_id: Option<Uuid>,
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    site_id: Option<Uuid>,
+    target: String,
+    #[serde(default)]
+    script_id: Option<Uuid>,
+    #[serde(default)]
+    warn_threshold: Option<f64>,
+    #[serde(default)]
+    crit_threshold: Option<f64>,
+    #[serde(default)]
+    interval_secs: Option<i64>,
+    #[serde(default)]
+    auto_restart: bool,
+}
+
+async fn post_check(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateCheckRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    if req.name.trim().is_empty() || (req.target.trim().is_empty() && req.script_id.is_none()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "name and target (or script_id) are required" })),
+        )
+            .into_response();
+    }
+    match db::create_check(
+        &state.db,
+        &req.name,
+        &req.check_type,
+        req.node_id,
+        req.tag.as_deref(),
+        req.site_id,
+        &req.target,
+        req.script_id,
+        req.warn_threshold.unwrap_or(80.0),
+        req.crit_threshold.unwrap_or(90.0),
+        req.interval_secs.unwrap_or(300),
+        req.auto_restart,
+    )
+    .await
+    {
+        Ok(chk) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "check.create",
+                &chk.name,
+                Some(&peer_addr.ip().to_string()),
+                &format!("type={} target={}", chk.check_type, chk.target),
+            )
+            .await;
+            // Immediately evaluate check in background so UI sees fresh status quickly
+            let st = state.clone();
+            let cid = chk.id;
+            tokio::spawn(async move {
+                crate::checks::run_check_now(&st, cid).await;
+            });
+            (StatusCode::CREATED, Json(chk)).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchCheckRequest {
+    enabled: bool,
+}
+
+async fn patch_check(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(check_id): Path<Uuid>,
+    Json(req): Json<PatchCheckRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::set_check_enabled(&state.db, check_id, req.enabled).await {
+        Ok(true) => Json(serde_json::json!({ "status": "updated", "enabled": req.enabled })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn remove_check(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(check_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::delete_check(&state.db, check_id).await {
+        Ok(true) => Json(serde_json::json!({ "status": "deleted" })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn trigger_check_now(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(check_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    let evaluated = crate::checks::run_check_now(&state, check_id).await;
+    Json(serde_json::json!({ "status": "ok", "evaluated": evaluated })).into_response()
+}
+
+async fn get_node_checks(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(node_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    let Ok(nodes) = db::list_nodes(&state.db).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Some(node) = nodes.into_iter().find(|n| n.id == node_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match db::list_node_checks_with_status(&state.db, &node).await {
+        Ok(list) => Json(list).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

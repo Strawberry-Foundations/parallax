@@ -64,13 +64,26 @@ pub enum ControlMessage {
     /// Out-of-band terminal resize notification.
     PtyResize(PtyResize),
     /// Request to execute a command/script on the agent.
-    RunScript { run_id: Uuid, command: String },
+    RunScript {
+        run_id: Uuid,
+        command: String,
+        #[serde(default)]
+        shell: Option<String>,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env_vars: Vec<ScriptEnvVar>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+    },
     /// Output/result of a script execution.
     ScriptResult {
         run_id: Uuid,
         stdout: String,
         stderr: String,
         exit_code: i32,
+        #[serde(default)]
+        duration_ms: Option<u64>,
     },
     /// Instruct an online agent to broadcast a Wake-on-LAN magic packet on its local subnet.
     WakeOnLan {
@@ -426,13 +439,50 @@ pub struct TerminalSessionSummary {
     pub pinned: bool,
 }
 
-/// Stored script snippet.
+/// Environment variable (optionally secret/masked) attached to a script or run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptEnvVar {
+    pub key: String,
+    pub value: String,
+    #[serde(default)]
+    pub is_secret: bool,
+}
+
+fn default_script_category() -> String {
+    "general".to_string()
+}
+
+fn default_script_shell() -> String {
+    "bash".to_string()
+}
+
+fn default_script_timeout() -> u64 {
+    60
+}
+
+fn default_run_status() -> String {
+    "completed".to_string()
+}
+
+/// Stored script snippet in the Script Library.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScriptRecord {
     pub id: Uuid,
     pub name: String,
     pub description: String,
     pub content: String,
+    #[serde(default = "default_script_category")]
+    pub category: String,
+    #[serde(default = "default_script_shell")]
+    pub shell: String,
+    #[serde(default)]
+    pub default_args: Vec<String>,
+    #[serde(default)]
+    pub env_vars: Vec<ScriptEnvVar>,
+    #[serde(default = "default_script_timeout")]
+    pub timeout_secs: u64,
+    #[serde(default)]
+    pub is_builtin: bool,
     pub created_at: String,
 }
 
@@ -448,4 +498,8 @@ pub struct ScriptRunRecord {
     pub stderr: String,
     pub started_at: String,
     pub ended_at: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+    #[serde(default = "default_run_status")]
+    pub status: String,
 }

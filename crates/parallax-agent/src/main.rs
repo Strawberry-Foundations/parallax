@@ -355,10 +355,25 @@ async fn run_session(
                     Ok(Some(ControlMessage::HeartbeatAck { timestamp })) => {
                         debug!(timestamp, "received HeartbeatAck");
                     }
-                    Ok(Some(ControlMessage::RunScript { run_id, command })) => {
+                    Ok(Some(ControlMessage::RunScript {
+                        run_id,
+                        command,
+                        shell,
+                        args,
+                        env_vars,
+                        timeout_secs,
+                    })) => {
                         let tx = ctrl_tx.clone();
                         tokio::spawn(async move {
-                            let result_msg = scripts::execute_script(run_id, command).await;
+                            let result_msg = scripts::execute_script(
+                                run_id,
+                                command,
+                                shell,
+                                args,
+                                env_vars,
+                                timeout_secs,
+                            )
+                            .await;
                             let _ = tx.send(result_msg).await;
                         });
                     }

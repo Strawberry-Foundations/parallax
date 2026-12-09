@@ -1,54 +1,132 @@
-import { useEffect, useState } from 'react';
-import { CalendarClock, Pause, Play, Plus, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import {
+  BookMarked,
+  CalendarClock,
+  Clock,
+  Eye,
+  EyeOff,
+  History,
+  Pause,
+  Pencil,
+  Play,
+  Plus,
+  RefreshCw,
+  Search,
+  Sparkles,
+  Terminal,
+  Trash2,
+  X,
+} from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
 import type {
   NodeSummary,
+  PendingTaskRecord,
   Role,
   ScheduledJobRecord,
+  ScriptEnvVar,
   ScriptRecord,
   ScriptRunRecord,
+  SiteSummary,
 } from '../types';
 
 interface ScriptsViewProps {
   nodes: NodeSummary[];
+  sites?: SiteSummary[];
+  activeSite?: SiteSummary | null;
   userRole: Role;
   initialSelectedIds?: string[];
   onToast: (msg: string) => void;
 }
 
+type ScriptsTab = 'library' | 'runner' | 'tasks' | 'queue';
+
+const CATEGORIES = [
+  { id: 'all', de: 'Alle', en: 'All' },
+  { id: 'diagnostics', de: 'Diagnose', en: 'Diagnostics' },
+  { id: 'maintenance', de: 'Wartung', en: 'Maintenance' },
+  { id: 'security', de: 'Security', en: 'Security' },
+  { id: 'deployment', de: 'Deployment', en: 'Deployment' },
+  { id: 'general', de: 'Allgemein', en: 'General' },
+];
+
 export function ScriptsView({
   nodes,
+  sites = [],
+  activeSite = null,
   userRole,
   initialSelectedIds,
   onToast,
 }: ScriptsViewProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const isDe = locale === 'de';
+  const [tab, setTab] = useState<ScriptsTab>(
+    initialSelectedIds && initialSelectedIds.length > 0 ? 'runner' : 'library'
+  );
+
+  // Data
+  const [scripts, setScripts] = useState<ScriptRecord[]>([]);
+  const [history, setHistory] = useState<ScriptRunRecord[]>([]);
+  const [jobs, setJobs] = useState<ScheduledJobRecord[]>([]);
+  const [queue, setQueue] = useState<PendingTaskRecord[]>([]);
+
+  // Library state
+  const [catFilter, setCatFilter] = useState('all');
+  const [libSearch, setLibSearch] = useState('');
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [edName, setEdName] = useState('');
+  const [edDesc, setEdDesc] = useState('');
+  const [edCat, setEdCat] = useState('maintenance');
+  const [edShell, setEdShell] = useState('bash');
+  const [edContent, setEdContent] = useState('');
+  const [edArgs, setEdArgs] = useState('');
+  const [edTimeout, setEdTimeout] = useState(60);
+  const [edEnvVars, setEdEnvVars] = useState<ScriptEnvVar[]>([]);
+
+  // Runner state
   const onlineNodes = nodes.filter((n) => n.status === 'online');
   const [selectedIds, setSelectedIds] = useState<string[]>(initialSelectedIds ?? []);
+  const [activeScriptId, setActiveScriptId] = useState<string | undefined>(undefined);
   const [command, setCommand] = useState('uname -a && uptime');
+  const [runShell, setRunShell] = useState('bash');
+  const [runArgs, setRunArgs] = useState('');
+  const [runTimeout, setRunTimeout] = useState(60);
+  const [queueOffline, setQueueOffline] = useState(true);
   const [running, setRunning] = useState(false);
   const [latestRuns, setLatestRuns] = useState<ScriptRunRecord[]>([]);
-  const [history, setHistory] = useState<ScriptRunRecord[]>([]);
-  const [snippets, setSnippets] = useState<ScriptRecord[]>([]);
-  const [jobs, setJobs] = useState<ScheduledJobRecord[]>([]);
-  const [snippetName, setSnippetName] = useState('');
-  const [snippetDesc, setSnippetDesc] = useState('');
+  const [histFilter, setHistFilter] = useState<'all' | 'ok' | 'fail'>('all');
+  const [histSearch, setHistSearch] = useState('');
+  const [expandedRunId, setExpandedRunId] = useState<string | null>(null);
+
+  // Scheduled Task Builder
   const [jobName, setJobName] = useState('');
-  const [jobCron, setJobCron] = useState('0 3 * * 0');
-  const [jobCommand, setJobCommand] = useState('docker system prune -f');
+  const [jobScriptId, setJobScriptId] = useState('');
+  const [jobCommand, setJobCommand] = useState('');
+  const [jobShell, setJobShell] = useState('bash');
+  const [jobTimeout, setJobTimeout] = useState(120);
+  const [schedulePreset, setSchedulePreset] = useState<'interval' | 'daily' | 'weekly' | 'cron'>('daily');
+  const [intervalMins, setIntervalMins] = useState(30);
+  const [dailyHour, setDailyHour] = useState(3);
+  const [dailyMin, setDailyMin] = useState(0);
+  const [weeklyDow, setWeeklyDow] = useState(0);
+  const [customCron, setCustomCron] = useState('0 3 * * 0');
   const [jobTags, setJobTags] = useState('');
+  const [jobSiteId, setJobSiteId] = useState<string>(activeSite?.id ?? '');
+  const [runIfOffline, setRunIfOffline] = useState(true);
 
   async function loadAll() {
     try {
-      const [s, r, j] = await Promise.all([
+      const [s, r, j, q] = await Promise.all([
         api.listScripts(),
         api.listScriptRuns(),
         api.listScheduledJobs(),
+        api.listPendingQueue(),
       ]);
-      setSnippets(s);
+      setScripts(s);
       setHistory(r);
       setJobs(j);
+      setQueue(q);
     } catch {
       // ignore
     }
@@ -61,6 +139,7 @@ export function ScriptsView({
   useEffect(() => {
     if (initialSelectedIds && initialSelectedIds.length > 0) {
       setSelectedIds(initialSelectedIds);
+      setTab('runner');
     }
   }, [initialSelectedIds]);
 
@@ -70,85 +149,285 @@ export function ScriptsView({
     }
   }, [onlineNodes.length]);
 
+  const nodeMap = useMemo(() => {
+    const m = new Map<string, NodeSummary>();
+    for (const n of nodes) m.set(n.id, n);
+    return m;
+  }, [nodes]);
+
+  const filteredScripts = useMemo(() => {
+    const q = libSearch.trim().toLowerCase();
+    return scripts.filter((s) => {
+      if (catFilter !== 'all' && s.category !== catFilter) return false;
+      if (!q) return true;
+      return (
+        s.name.toLowerCase().includes(q) ||
+        s.description.toLowerCase().includes(q) ||
+        s.shell.toLowerCase().includes(q)
+      );
+    });
+  }, [scripts, catFilter, libSearch]);
+
+  const filteredHistory = useMemo(() => {
+    const q = histSearch.trim().toLowerCase();
+    return history.filter((r) => {
+      if (histFilter === 'ok' && r.exit_code !== 0) return false;
+      if (histFilter === 'fail' && r.exit_code === 0) return false;
+      if (!q) return true;
+      const host = nodeMap.get(r.node_id)?.hostname ?? r.node_id;
+      return (
+        host.toLowerCase().includes(q) ||
+        r.command.toLowerCase().includes(q) ||
+        r.stdout.toLowerCase().includes(q) ||
+        r.stderr.toLowerCase().includes(q)
+      );
+    });
+  }, [history, histFilter, histSearch, nodeMap]);
+
+  function openNewScript() {
+    setEditingId(null);
+    setEdName('');
+    setEdDesc('');
+    setEdCat('maintenance');
+    setEdShell('bash');
+    setEdContent('#!/usr/bin/env bash\nset -euo pipefail\n');
+    setEdArgs('');
+    setEdTimeout(60);
+    setEdEnvVars([]);
+    setEditorOpen(true);
+  }
+
+  function openEditScript(s: ScriptRecord) {
+    setEditingId(s.id);
+    setEdName(s.name);
+    setEdDesc(s.description);
+    setEdCat(s.category || 'general');
+    setEdShell(s.shell || 'bash');
+    setEdContent(s.content);
+    setEdArgs((s.default_args ?? []).join(' '));
+    setEdTimeout(s.timeout_secs || 60);
+    setEdEnvVars(s.env_vars ?? []);
+    setEditorOpen(true);
+  }
+
+  async function saveScript(e: React.FormEvent) {
+    e.preventDefault();
+    if (!edName.trim() || !edContent.trim()) {
+      return onToast(isDe ? 'Name und Skript-Inhalt sind erforderlich.' : 'Name and script content are required.');
+    }
+    const argsList = edArgs
+      .split(/\s+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const cleanEnv = edEnvVars.filter((v) => v.key.trim() !== '');
+    try {
+      if (editingId) {
+        await api.updateScript(editingId, {
+          name: edName.trim(),
+          description: edDesc.trim(),
+          content: edContent,
+          category: edCat,
+          shell: edShell,
+          default_args: argsList,
+          env_vars: cleanEnv,
+          timeout_secs: edTimeout,
+        });
+        onToast(isDe ? 'Skript aktualisiert.' : 'Script updated.');
+      } else {
+        await api.createScript(edName.trim(), edDesc.trim(), edContent, {
+          category: edCat,
+          shell: edShell,
+          default_args: argsList,
+          env_vars: cleanEnv,
+          timeout_secs: edTimeout,
+        });
+        onToast(isDe ? 'Skript in Bibliothek gespeichert.' : 'Script saved to library.');
+      }
+      setEditorOpen(false);
+      loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Fehler');
+    }
+  }
+
+  function loadIntoRunner(s: ScriptRecord) {
+    setActiveScriptId(s.id);
+    setCommand(s.content);
+    setRunShell(s.shell || 'bash');
+    setRunArgs((s.default_args ?? []).join(' '));
+    setRunTimeout(s.timeout_secs || 60);
+    setTab('runner');
+  }
+
+  async function handleRun() {
+    if (!command.trim() || selectedIds.length === 0) {
+      return onToast(
+        isDe
+          ? 'Mindestens ein Zielgerät auswählen und einen Befehl eingeben.'
+          : 'Select at least one target device and enter a command.'
+      );
+    }
+    setRunning(true);
+    try {
+      const argsList = runArgs
+        .split(/\s+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const results = await api.runBulkScript(selectedIds, command, activeScriptId, {
+        shell: runShell,
+        args: argsList,
+        timeout_secs: runTimeout,
+        queue_offline: queueOffline,
+      });
+      setLatestRuns(results);
+      const queuedCount = results.filter((r) => r.status === 'queued').length;
+      const doneCount = results.length - queuedCount;
+      onToast(
+        isDe
+          ? `Ausgeführt auf ${doneCount} Online-Gerät(en)${queuedCount > 0 ? `, ${queuedCount} in Offline-Queue` : ''}.`
+          : `Executed on ${doneCount} online device(s)${queuedCount > 0 ? `, ${queuedCount} queued for offline` : ''}.`
+      );
+      loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Fehler');
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  function computeCronExpr(): string {
+    if (schedulePreset === 'interval') {
+      const m = Math.max(1, Math.min(59, intervalMins));
+      return `*/${m} * * * *`;
+    }
+    if (schedulePreset === 'daily') {
+      return `${dailyMin} ${dailyHour} * * *`;
+    }
+    if (schedulePreset === 'weekly') {
+      return `${dailyMin} ${dailyHour} * * ${weeklyDow}`;
+    }
+    return customCron.trim();
+  }
+
+  async function handleCreateJob(e: React.FormEvent) {
+    e.preventDefault();
+    const cron = computeCronExpr();
+    if (!jobName.trim() || !jobCommand.trim()) {
+      return onToast(isDe ? 'Task-Name und Befehl sind erforderlich.' : 'Task name and command are required.');
+    }
+    try {
+      await api.createScheduledJob({
+        name: jobName.trim(),
+        cron_expr: cron,
+        command: jobCommand,
+        script_id: jobScriptId || null,
+        target_tags: jobTags
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+        site_id: jobSiteId || null,
+        run_if_offline: runIfOffline,
+        schedule_kind: schedulePreset,
+        shell: jobShell,
+        timeout_secs: jobTimeout,
+      });
+      setJobName('');
+      onToast(isDe ? 'Geplanter Task erstellt.' : 'Scheduled task created.');
+      loadAll();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Fehler');
+    }
+  }
+
   function toggleNode(id: string) {
     setSelectedIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
     );
   }
 
-  async function handleRun() {
-    if (!command.trim() || selectedIds.length === 0) {
-      onToast('Select at least one online node and enter a command.');
-      return;
-    }
-    setRunning(true);
-    try {
-      const results = await api.runBulkScript(selectedIds, command);
-      setLatestRuns(results);
-      onToast(`Executed on ${results.length} node(s).`);
-      loadAll();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Script execution failed');
-    } finally {
-      setRunning(false);
-    }
-  }
-
-  async function handleSaveSnippet() {
-    if (!snippetName.trim() || !command.trim()) {
-      onToast('Provide a snippet name and command.');
-      return;
-    }
-    try {
-      await api.createScript(snippetName.trim(), snippetDesc.trim(), command);
-      setSnippetName('');
-      setSnippetDesc('');
-      onToast('Snippet saved.');
-      loadAll();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed to save snippet');
-    }
-  }
-
-  const nodeName = (id: string) => nodes.find((n) => n.id === id)?.hostname ?? id.slice(0, 8);
+  const tabs: { id: ScriptsTab; label: string; icon: typeof BookMarked; badge?: number }[] = [
+    {
+      id: 'library',
+      label: isDe ? 'Script-Bibliothek' : 'Script Library',
+      icon: BookMarked,
+      badge: scripts.length,
+    },
+    {
+      id: 'runner',
+      label: isDe ? 'Ausführen & Historie' : 'Run & History',
+      icon: Terminal,
+    },
+    {
+      id: 'tasks',
+      label: isDe ? 'Geplante Tasks' : 'Scheduled Tasks',
+      icon: CalendarClock,
+      badge: jobs.filter((j) => j.enabled).length,
+    },
+    {
+      id: 'queue',
+      label: isDe ? 'Offline-Queue' : 'Offline Queue',
+      icon: Clock,
+      badge: queue.length,
+    },
+  ];
 
   return (
-    <div className="max-w-6xl space-y-5">
-      <div className="px-1">
-        <h1 className="text-3xl m3-display">{t('scripts.title')}</h1>
-        <p className="text-xs mt-0.5" style={{ color: 'var(--md-on-surface-variant)' }}>
-          {t('scripts.subtitle')}
-        </p>
+    <div className="max-w-7xl space-y-5 pb-8">
+      {/* Header & Tabs */}
+      <div className="px-1 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-3xl m3-display">{t('nav.scripts')}</h1>
+          <p className="text-xs mt-0.5" style={{ color: 'var(--md-on-surface-variant)' }}>
+            {isDe
+              ? 'Kategorisierte Script-Library (Bash, Python, PowerShell), geplante Tasks mit Offline-Nachhol-Queue und Run-Historie.'
+              : 'Categorized script library (Bash, Python, PowerShell), scheduled tasks with offline catch-up queue, and full run history.'}
+          </p>
+        </div>
+
+        <div
+          className="inline-flex flex-wrap items-center gap-1 p-1 rounded-full"
+          style={{ background: 'var(--md-surface-container)' }}
+        >
+          {tabs.map((tb) => {
+            const Icon = tb.icon;
+            const active = tab === tb.id;
+            return (
+              <button
+                key={tb.id}
+                onClick={() => setTab(tb.id)}
+                className="px-3.5 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-all duration-200"
+                style={
+                  active
+                    ? {
+                        background: 'var(--md-primary-container)',
+                        color: 'var(--md-on-primary-container)',
+                      }
+                    : { color: 'var(--md-on-surface-variant)' }
+                }
+              >
+                <Icon className="w-3.5 h-3.5" />
+                <span>{tb.label}</span>
+                {tb.badge !== undefined && tb.badge > 0 && (
+                  <span className="text-[10px] font-mono font-bold opacity-75">({tb.badge})</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-        <div className="lg:col-span-2 m3-card p-5 space-y-3.5">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-bold">{t('scripts.targetFleet')}</span>
-            <span
-              className="font-mono px-2.5 py-0.5 rounded-full"
-              style={{
-                background: 'var(--md-surface-container)',
-                color: 'var(--md-on-surface-variant)',
-              }}
-            >
-              {selectedIds.length} / {onlineNodes.length} {t('scripts.selected')}
-            </span>
-          </div>
-
-          <div className="flex flex-wrap gap-2">
-            {onlineNodes.length === 0 ? (
-              <span className="text-xs" style={{ color: 'var(--md-on-surface-muted)' }}>
-                {t('scripts.noOnline')}
-              </span>
-            ) : (
-              onlineNodes.map((n) => {
-                const active = selectedIds.includes(n.id);
+      {/* TAB 1: SCRIPT LIBRARY */}
+      {tab === 'library' && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {CATEGORIES.map((c) => {
+                const active = catFilter === c.id;
                 return (
                   <button
-                    key={n.id}
-                    onClick={() => toggleNode(n.id)}
-                    className="px-3 py-1.5 rounded-full text-xs font-mono font-semibold cursor-pointer transition-all duration-200"
+                    key={c.id}
+                    onClick={() => setCatFilter(c.id)}
+                    className="px-3 py-1.5 rounded-full text-xs font-semibold cursor-pointer transition-all"
                     style={
                       active
                         ? {
@@ -161,345 +440,891 @@ export function ScriptsView({
                           }
                     }
                   >
-                    {n.hostname}
+                    {isDe ? c.de : c.en}
                   </button>
                 );
-              })
-            )}
-          </div>
+              })}
+            </div>
 
-          <textarea
-            rows={4}
-            value={command}
-            onChange={(e) => setCommand(e.target.value)}
-            placeholder={t('scripts.placeholder')}
-            className="m3-input w-full p-3.5 text-xs font-mono"
-          />
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            {userRole === 'admin' ? (
-              <div className="flex flex-wrap items-center gap-2">
-                <input
-                  value={snippetName}
-                  onChange={(e) => setSnippetName(e.target.value)}
-                  placeholder={t('scripts.snippetName')}
-                  className="m3-input px-3 py-1.5 text-xs font-mono w-32"
+            <div className="flex items-center gap-2">
+              <div className="relative">
+                <Search
+                  className="w-3.5 h-3.5 absolute left-3 top-2.5"
+                  style={{ color: 'var(--md-on-surface-muted)' }}
                 />
                 <input
-                  value={snippetDesc}
-                  onChange={(e) => setSnippetDesc(e.target.value)}
-                  placeholder={t('scripts.snippetDesc')}
-                  className="m3-input px-3 py-1.5 text-xs w-40"
+                  value={libSearch}
+                  onChange={(e) => setLibSearch(e.target.value)}
+                  placeholder={isDe ? 'Skripte suchen…' : 'Search scripts…'}
+                  className="m3-input pl-8 pr-3 py-1.5 text-xs rounded-full!"
                 />
+              </div>
+              {userRole === 'admin' && (
                 <button
-                  onClick={handleSaveSnippet}
-                  className="m3-btn-tonal px-3 py-1.5 text-xs inline-flex items-center gap-1"
+                  onClick={openNewScript}
+                  className="m3-btn-filled px-4 py-2 text-xs inline-flex items-center gap-1.5"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  {t('scripts.saveSnippet')}
+                  <span>{isDe ? 'Neues Skript' : 'New Script'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Create / Edit Script Form */}
+          {editorOpen && userRole === 'admin' && (
+            <form onSubmit={saveScript} className="m3-card p-5 space-y-4 m3-enter">
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-bold">
+                  {editingId
+                    ? isDe
+                      ? 'Skript bearbeiten'
+                      : 'Edit Script'
+                    : isDe
+                      ? 'Neues Skript anlegen'
+                      : 'Create New Script'}
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setEditorOpen(false)}
+                  className="m3-btn-tonal p-1.5"
+                >
+                  <X className="w-4 h-4" />
                 </button>
               </div>
-            ) : (
-              <div />
-            )}
 
-            <button
-              onClick={handleRun}
-              disabled={running || selectedIds.length === 0 || userRole === 'viewer'}
-              className="m3-btn-filled px-4 py-2 text-xs inline-flex items-center gap-1.5"
-            >
-              <Play className="w-3.5 h-3.5" />
-              {running ? t('scripts.running') : t('scripts.run')}
-            </button>
-          </div>
-        </div>
-
-        <div className="m3-card p-5 space-y-3">
-          <div className="text-sm font-bold tracking-tight">{t('scripts.savedSnippets')}</div>
-          <div className="space-y-2 max-h-64 overflow-y-auto">
-            {snippets.length === 0 ? (
-              <p className="text-xs" style={{ color: 'var(--md-on-surface-muted)' }}>
-                {t('scripts.noSnippets')}
-              </p>
-            ) : (
-              snippets.map((s) => (
-                <button
-                  key={s.id}
-                  onClick={() => setCommand(s.content)}
-                  className="w-full text-left p-3 rounded-[18px] cursor-pointer transition-colors hover:bg-[var(--md-secondary-container)]"
-                  style={{ background: 'var(--md-surface-low)' }}
+              <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                <input
+                  value={edName}
+                  onChange={(e) => setEdName(e.target.value)}
+                  placeholder={isDe ? 'Skript-Name' : 'Script name'}
+                  className="m3-input px-3.5 py-2 text-xs md:col-span-2"
+                  required
+                />
+                <select
+                  value={edCat}
+                  onChange={(e) => setEdCat(e.target.value)}
+                  className="m3-input px-3 py-2 text-xs"
                 >
-                  <div className="text-xs font-semibold">{s.name}</div>
-                  {s.description && (
-                    <div
-                      className="text-[11px] truncate"
-                      style={{ color: 'var(--md-on-surface-muted)' }}
+                  {CATEGORIES.filter((c) => c.id !== 'all').map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {isDe ? c.de : c.en}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={edShell}
+                  onChange={(e) => setEdShell(e.target.value)}
+                  className="m3-input px-3 py-2 text-xs font-mono"
+                >
+                  <option value="bash">bash</option>
+                  <option value="sh">sh</option>
+                  <option value="python3">python3</option>
+                  <option value="powershell">powershell</option>
+                </select>
+              </div>
+
+              <input
+                value={edDesc}
+                onChange={(e) => setEdDesc(e.target.value)}
+                placeholder={isDe ? 'Kurzbeschreibung' : 'Short description'}
+                className="m3-input w-full px-3.5 py-2 text-xs"
+              />
+
+              <textarea
+                rows={7}
+                value={edContent}
+                onChange={(e) => setEdContent(e.target.value)}
+                className="m3-input w-full px-3.5 py-2.5 text-xs font-mono"
+                required
+              />
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <input
+                  value={edArgs}
+                  onChange={(e) => setEdArgs(e.target.value)}
+                  placeholder={isDe ? 'Standard-Argumente (z. B. --force)' : 'Default CLI args'}
+                  className="m3-input px-3.5 py-2 text-xs font-mono md:col-span-2"
+                />
+                <div className="flex items-center gap-2">
+                  <span className="text-xs opacity-75">Timeout (s):</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={3600}
+                    value={edTimeout}
+                    onChange={(e) => setEdTimeout(Number(e.target.value) || 60)}
+                    className="m3-input flex-1 px-3 py-2 text-xs font-mono"
+                  />
+                </div>
+              </div>
+
+              {/* Env Vars & Secrets */}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold">
+                    {isDe ? 'Umgebungsvariablen & Secrets' : 'Environment Variables & Secrets'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEdEnvVars((prev) => [...prev, { key: '', value: '', is_secret: false }])
+                    }
+                    className="m3-btn-tonal px-2.5 py-1 text-[11px] inline-flex items-center gap-1"
+                  >
+                    <Plus className="w-3 h-3" /> Variable
+                  </button>
+                </div>
+                {edEnvVars.map((ev, i) => (
+                  <div key={i} className="flex flex-wrap items-center gap-2">
+                    <input
+                      value={ev.key}
+                      onChange={(e) =>
+                        setEdEnvVars((prev) =>
+                          prev.map((x, idx) => (idx === i ? { ...x, key: e.target.value } : x))
+                        )
+                      }
+                      placeholder="KEY"
+                      className="m3-input w-40 px-3 py-1.5 text-xs font-mono"
+                    />
+                    <input
+                      type={ev.is_secret ? 'password' : 'text'}
+                      value={ev.value}
+                      onChange={(e) =>
+                        setEdEnvVars((prev) =>
+                          prev.map((x, idx) => (idx === i ? { ...x, value: e.target.value } : x))
+                        )
+                      }
+                      placeholder="value"
+                      className="m3-input flex-1 px-3 py-1.5 text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEdEnvVars((prev) =>
+                          prev.map((x, idx) =>
+                            idx === i ? { ...x, is_secret: !x.is_secret } : x
+                          )
+                        )
+                      }
+                      className="m3-btn-tonal p-1.5"
+                      title={isDe ? 'Als Secret maskieren' : 'Mask as secret'}
                     >
-                      {s.description}
+                      {ev.is_secret ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEdEnvVars((prev) => prev.filter((_, idx) => idx !== i))}
+                      className="m3-btn-tonal p-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditorOpen(false)}
+                  className="m3-btn-outlined px-4 py-2 text-xs"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button type="submit" className="m3-btn-filled px-5 py-2 text-xs">
+                  {t('common.save')}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Script Cards Grid */}
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
+            {filteredScripts.map((s) => (
+              <div key={s.id} className="m3-card p-5 flex flex-col justify-between gap-3">
+                <div className="space-y-2">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="font-bold text-sm leading-snug">{s.name}</div>
+                    <span
+                      className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full shrink-0"
+                      style={{
+                        background: 'var(--md-primary-container)',
+                        color: 'var(--md-on-primary-container)',
+                      }}
+                    >
+                      {s.shell}
+                    </span>
+                  </div>
+                  <p className="text-xs leading-relaxed" style={{ color: 'var(--md-on-surface-variant)' }}>
+                    {s.description || '—'}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                    <span
+                      className="px-2 py-0.5 rounded-full"
+                      style={{ background: 'var(--md-surface-container)' }}
+                    >
+                      {s.category}
+                    </span>
+                    <span
+                      className="px-2 py-0.5 rounded-full"
+                      style={{ background: 'var(--md-surface-container)' }}
+                    >
+                      {s.timeout_secs}s timeout
+                    </span>
+                    {s.is_builtin && (
+                      <span
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full"
+                        style={{
+                          background: 'var(--md-online-container)',
+                          color: 'var(--md-online)',
+                        }}
+                      >
+                        <Sparkles className="w-2.5 h-2.5" /> Built-in
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center justify-between gap-2 pt-2 border-t" style={{ borderColor: 'var(--md-outline-variant)' }}>
+                  <button
+                    onClick={() => loadIntoRunner(s)}
+                    className="m3-btn-filled px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>{isDe ? 'Ausführen' : 'Run'}</span>
+                  </button>
+                  {userRole === 'admin' && (
+                    <div className="flex items-center gap-1">
+                      <button
+                        onClick={() => openEditScript(s)}
+                        className="m3-btn-tonal p-1.5"
+                        title={t('common.edit')}
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={async () => {
+                          if (!confirm(isDe ? `Skript „${s.name}“ löschen?` : `Delete script "${s.name}"?`)) return;
+                          await api.deleteScript(s.id);
+                          loadAll();
+                        }}
+                        className="m3-btn-tonal p-1.5"
+                        title={t('common.delete')}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
                   )}
-                  <div
-                    className="text-[11px] font-mono truncate mt-1"
-                    style={{ color: 'var(--md-primary)' }}
-                  >
-                    {s.content}
-                  </div>
-                </button>
-              ))
-            )}
-          </div>
-        </div>
-      </div>
-
-      {latestRuns.length > 0 && (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-          {latestRuns.map((r) => (
-            <div key={r.id} className="m3-card p-4 space-y-2.5 m3-pop">
-              <div className="flex items-center justify-between text-xs font-mono">
-                <span className="font-bold">{nodeName(r.node_id)}</span>
-                <span
-                  className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold"
-                  style={
-                    r.exit_code === 0
-                      ? { background: 'var(--md-online-container)', color: 'var(--md-online)' }
-                      : { background: 'var(--md-offline-container)', color: 'var(--md-offline)' }
-                  }
-                >
-                  exit {r.exit_code ?? '?'}
-                </span>
+                </div>
               </div>
-              <pre
-                className="rounded-2xl p-3 text-xs font-mono max-h-48 overflow-auto whitespace-pre-wrap"
-                style={{
-                  background: 'var(--md-surface-low)',
-                  color: 'var(--md-on-surface)',
-                }}
-              >
-                {r.stdout || '(empty stdout)'}
-                {r.stderr ? `\n--- stderr ---\n${r.stderr}` : ''}
-              </pre>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
       )}
 
-      <div className="m3-card overflow-hidden">
-        <div
-          className="px-5 py-3 text-xs font-bold"
-          style={{ background: 'var(--md-surface-container)' }}
-        >
-          {t('scripts.history')}
-        </div>
-        <table className="w-full text-left text-xs font-mono">
-          <thead
-            className="text-[11px] uppercase border-b"
-            style={{
-              borderColor: 'var(--md-outline-variant)',
-              color: 'var(--md-on-surface-muted)',
-            }}
-          >
-            <tr>
-              <th className="px-5 py-2.5 font-semibold">{t('scripts.colNode')}</th>
-              <th className="px-5 py-2.5 font-semibold">{t('scripts.colCommand')}</th>
-              <th className="px-5 py-2.5 font-semibold">{t('scripts.colExit')}</th>
-              <th className="px-5 py-2.5 font-semibold">{t('scripts.colOutput')}</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y" style={{ borderColor: 'var(--md-outline-variant)' }}>
-            {history.slice(0, 20).map((r) => (
-              <tr key={r.id} className="hover:bg-[var(--md-surface-low)] transition-colors">
-                <td className="px-5 py-2.5 font-semibold">{nodeName(r.node_id)}</td>
-                <td className="px-5 py-2.5 max-w-xs truncate" style={{ color: 'var(--md-primary)' }}>
-                  {r.command}
-                </td>
-                <td
-                  className="px-5 py-2.5 font-semibold"
-                  style={{
-                    color: r.exit_code === 0 ? 'var(--md-online)' : 'var(--md-offline)',
-                  }}
+      {/* TAB 2: RUNNER & HISTORY */}
+      {tab === 'runner' && (
+        <div className="space-y-5">
+          <div className="m3-card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-bold">
+                {isDe ? 'Zielgeräte auswählen' : 'Select Target Devices'} ({selectedIds.length}/{nodes.length})
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setSelectedIds(onlineNodes.map((n) => n.id))}
+                  className="m3-btn-tonal px-3 py-1 text-[11px]"
                 >
-                  {r.exit_code ?? '-'}
-                </td>
-                <td
-                  className="px-5 py-2.5 max-w-md truncate"
-                  style={{ color: 'var(--md-on-surface-variant)' }}
+                  {isDe ? 'Alle Online' : 'All Online'} ({onlineNodes.length})
+                </button>
+                <button
+                  onClick={() => setSelectedIds(nodes.map((n) => n.id))}
+                  className="m3-btn-tonal px-3 py-1 text-[11px]"
                 >
-                  {(r.stdout || r.stderr).replace(/\s+/g, ' ')}
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+                  {isDe ? 'Alle (inkl. Offline)' : 'All (incl. Offline)'} ({nodes.length})
+                </button>
+                <button
+                  onClick={() => setSelectedIds([])}
+                  className="m3-btn-outlined px-3 py-1 text-[11px]"
+                >
+                  {isDe ? 'Keine' : 'None'}
+                </button>
+              </div>
+            </div>
 
-      {/* Scheduled Cron Jobs */}
-      <div className="m3-card p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-sm font-bold flex items-center gap-2">
-              <CalendarClock className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
-              Zeitgesteuerte Cron-Jobs ({jobs.length})
-            </h2>
-            <p className="text-[11px] mt-0.5" style={{ color: 'var(--md-on-surface-variant)' }}>
-              Automatische Skript-Ausführung nach 5-Felder-Cron (UTC: Min Std Tag Monat Wochentag). Leer bei Tags = alle Online-Geräte.
-            </p>
-          </div>
-          <div className="flex flex-wrap gap-1.5 text-[10px] font-mono">
-            {[
-              { label: 'Stündlich', cron: '0 * * * *' },
-              { label: 'Täglich 03:00', cron: '0 3 * * *' },
-              { label: 'Sonntags 03:00', cron: '0 3 * * 0' },
-            ].map((p) => (
-              <button
-                key={p.label}
-                type="button"
-                onClick={() => setJobCron(p.cron)}
-                className="m3-btn-tonal px-2.5 py-1 text-[10px]"
+            <div className="flex flex-wrap gap-2">
+              {nodes.map((n) => {
+                const sel = selectedIds.includes(n.id);
+                return (
+                  <button
+                    key={n.id}
+                    onClick={() => toggleNode(n.id)}
+                    className="px-3 py-1.5 rounded-full text-xs font-mono inline-flex items-center gap-1.5 cursor-pointer border transition-all"
+                    style={
+                      sel
+                        ? {
+                            background: 'var(--md-primary-container)',
+                            color: 'var(--md-on-primary-container)',
+                            borderColor: 'var(--md-primary)',
+                          }
+                        : {
+                            background: 'var(--md-surface-container)',
+                            color: 'var(--md-on-surface-variant)',
+                            borderColor: 'var(--md-outline-variant)',
+                          }
+                    }
+                  >
+                    <span
+                      className="w-2 h-2 rounded-full"
+                      style={{
+                        background:
+                          n.status === 'online' ? 'var(--md-online)' : 'var(--md-on-surface-muted)',
+                      }}
+                    />
+                    {n.hostname}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5">
+              <select
+                value={runShell}
+                onChange={(e) => setRunShell(e.target.value)}
+                className="m3-input px-3 py-2 text-xs font-mono"
               >
-                {p.label}
-              </button>
+                <option value="bash">bash</option>
+                <option value="sh">sh</option>
+                <option value="python3">python3</option>
+                <option value="powershell">powershell</option>
+              </select>
+              <input
+                value={runArgs}
+                onChange={(e) => setRunArgs(e.target.value)}
+                placeholder={isDe ? 'Optionale Argumente…' : 'Optional CLI args…'}
+                className="m3-input px-3.5 py-2 text-xs font-mono md:col-span-2"
+              />
+              <div className="flex items-center gap-2">
+                <span className="text-xs opacity-70">Timeout:</span>
+                <input
+                  type="number"
+                  min={5}
+                  max={3600}
+                  value={runTimeout}
+                  onChange={(e) => setRunTimeout(Number(e.target.value) || 60)}
+                  className="m3-input flex-1 px-3 py-2 text-xs font-mono"
+                />
+              </div>
+            </div>
+
+            <textarea
+              rows={5}
+              value={command}
+              onChange={(e) => {
+                setCommand(e.target.value);
+                setActiveScriptId(undefined);
+              }}
+              placeholder={t('scripts.placeholder')}
+              className="m3-input w-full px-3.5 py-2.5 text-xs font-mono"
+            />
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={queueOffline}
+                  onChange={(e) => setQueueOffline(e.target.checked)}
+                />
+                <span>
+                  {isDe
+                    ? 'Offline-Geräte automatisch in Warteschlange einreihen (bei Reconnect ausführen)'
+                    : 'Queue offline devices automatically (run when back online)'}
+                </span>
+              </label>
+
+              {userRole !== 'viewer' && (
+                <button
+                  onClick={handleRun}
+                  disabled={running || selectedIds.length === 0}
+                  className="m3-btn-filled px-5 py-2 text-xs inline-flex items-center gap-2"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>{running ? t('scripts.running') : t('scripts.run')}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Live Results */}
+          {latestRuns.length > 0 && (
+            <div className="m3-card p-5 space-y-3">
+              <div className="text-sm font-bold">
+                {isDe ? 'Aktuelle Ergebnisse' : 'Latest Execution Output'}
+              </div>
+              <div className="space-y-2.5">
+                {latestRuns.map((r) => (
+                  <div
+                    key={r.id}
+                    className="p-3.5 rounded-2xl space-y-2"
+                    style={{ background: 'var(--md-surface-container)' }}
+                  >
+                    <div className="flex items-center justify-between text-xs font-mono">
+                      <span className="font-bold">
+                        {nodeMap.get(r.node_id)?.hostname ?? r.node_id.slice(0, 8)}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        {r.duration_ms != null && (
+                          <span className="opacity-70">{r.duration_ms} ms</span>
+                        )}
+                        <span
+                          className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase"
+                          style={
+                            r.status === 'queued'
+                              ? { background: 'var(--md-warn-container)', color: 'var(--md-warn)' }
+                              : r.exit_code === 0
+                                ? { background: 'var(--md-online-container)', color: 'var(--md-online)' }
+                                : { background: 'var(--md-offline-container)', color: 'var(--md-offline)' }
+                          }
+                        >
+                          {r.status === 'queued' ? 'QUEUED' : `EXIT ${r.exit_code}`}
+                        </span>
+                      </div>
+                    </div>
+                    {r.stdout && (
+                      <pre className="text-[11px] font-mono whitespace-pre-wrap rounded-xl p-2.5 overflow-x-auto" style={{ background: 'var(--md-surface-card)' }}>
+                        {r.stdout}
+                      </pre>
+                    )}
+                    {r.stderr && (
+                      <pre className="text-[11px] font-mono whitespace-pre-wrap rounded-xl p-2.5 overflow-x-auto" style={{ background: 'var(--md-offline-container)', color: 'var(--md-offline)' }}>
+                        {r.stderr}
+                      </pre>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* Filterable Run History */}
+          <div className="m3-card p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-sm font-bold">
+                <History className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+                <span>{t('scripts.history')} ({filteredHistory.length})</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={histSearch}
+                  onChange={(e) => setHistSearch(e.target.value)}
+                  placeholder={isDe ? 'Host, Befehl oder Output filtern…' : 'Filter host, command or output…'}
+                  className="m3-input px-3 py-1.5 text-xs rounded-full!"
+                />
+                {(['all', 'ok', 'fail'] as const).map((f) => (
+                  <button
+                    key={f}
+                    onClick={() => setHistFilter(f)}
+                    className="px-3 py-1 rounded-full text-xs font-semibold cursor-pointer"
+                    style={
+                      histFilter === f
+                        ? {
+                            background: 'var(--md-primary-container)',
+                            color: 'var(--md-on-primary-container)',
+                          }
+                        : { background: 'var(--md-surface-container)' }
+                    }
+                  >
+                    {f === 'all' ? t('common.all') : f === 'ok' ? 'OK (0)' : 'Fail'}
+                  </button>
+                ))}
+                <button onClick={loadAll} className="m3-btn-tonal p-1.5">
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {filteredHistory.slice(0, 60).map((r) => {
+                const expanded = expandedRunId === r.id;
+                return (
+                  <div
+                    key={r.id}
+                    className="rounded-2xl overflow-hidden"
+                    style={{ background: 'var(--md-surface-container)' }}
+                  >
+                    <button
+                      onClick={() => setExpandedRunId(expanded ? null : r.id)}
+                      className="w-full px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-left cursor-pointer"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <span
+                          className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold shrink-0"
+                          style={
+                            r.exit_code === 0
+                              ? { background: 'var(--md-online-container)', color: 'var(--md-online)' }
+                              : r.exit_code === null
+                                ? { background: 'var(--md-warn-container)', color: 'var(--md-warn)' }
+                                : { background: 'var(--md-offline-container)', color: 'var(--md-offline)' }
+                          }
+                        >
+                          {r.exit_code === null ? 'RUN' : r.exit_code}
+                        </span>
+                        <span className="font-mono font-semibold shrink-0">
+                          {nodeMap.get(r.node_id)?.hostname ?? r.node_id.slice(0, 8)}
+                        </span>
+                        <span className="font-mono truncate opacity-80 max-w-md">
+                          {r.command.split('\n')[0]}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 text-[11px] font-mono opacity-70 shrink-0">
+                        {r.duration_ms != null && <span>{r.duration_ms} ms</span>}
+                        <span>{new Date(r.started_at).toLocaleString()}</span>
+                      </div>
+                    </button>
+                    {expanded && (
+                      <div className="px-4 pb-3 space-y-2 border-t pt-2.5" style={{ borderColor: 'var(--md-outline-variant)' }}>
+                        {r.stdout && (
+                          <pre className="text-[11px] font-mono whitespace-pre-wrap rounded-xl p-2.5 max-h-64 overflow-auto" style={{ background: 'var(--md-surface-card)' }}>
+                            {r.stdout}
+                          </pre>
+                        )}
+                        {r.stderr && (
+                          <pre className="text-[11px] font-mono whitespace-pre-wrap rounded-xl p-2.5 max-h-64 overflow-auto" style={{ background: 'var(--md-offline-container)', color: 'var(--md-offline)' }}>
+                            {r.stderr}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* TAB 3: SCHEDULED TASKS */}
+      {tab === 'tasks' && (
+        <div className="space-y-5">
+          {userRole === 'admin' && (
+            <form onSubmit={handleCreateJob} className="m3-card p-5 space-y-4">
+              <div className="text-sm font-bold">
+                {isDe ? 'Neuen geplanten Task erstellen' : 'Create Scheduled Task'}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <input
+                  value={jobName}
+                  onChange={(e) => setJobName(e.target.value)}
+                  placeholder={isDe ? 'Task-Name (z. B. Nächtlicher Docker Prune)' : 'Task name'}
+                  className="m3-input px-3.5 py-2 text-xs"
+                  required
+                />
+                <select
+                  value={jobScriptId}
+                  onChange={(e) => {
+                    setJobScriptId(e.target.value);
+                    const found = scripts.find((s) => s.id === e.target.value);
+                    if (found) {
+                      setJobCommand(found.content);
+                      setJobShell(found.shell);
+                      setJobTimeout(found.timeout_secs);
+                      if (!jobName) setJobName(found.name);
+                    }
+                  }}
+                  className="m3-input px-3 py-2 text-xs"
+                >
+                  <option value="">{isDe ? '— Aus Script-Bibliothek wählen —' : '— Pick from Script Library —'}</option>
+                  {scripts.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      [{s.shell}] {s.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={schedulePreset}
+                  onChange={(e) =>
+                    setSchedulePreset(e.target.value as 'interval' | 'daily' | 'weekly' | 'cron')
+                  }
+                  className="m3-input px-3 py-2 text-xs"
+                >
+                  <option value="interval">{isDe ? 'Intervall (alle X Min.)' : 'Interval (every X min)'}</option>
+                  <option value="daily">{isDe ? 'Täglich (UTC)' : 'Daily (UTC)'}</option>
+                  <option value="weekly">{isDe ? 'Wöchentlich (UTC)' : 'Weekly (UTC)'}</option>
+                  <option value="cron">{isDe ? 'Eigener Cron-Ausdruck' : 'Custom Cron'}</option>
+                </select>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 text-xs">
+                {schedulePreset === 'interval' && (
+                  <label className="inline-flex items-center gap-2">
+                    <span>{isDe ? 'Alle' : 'Every'}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={59}
+                      value={intervalMins}
+                      onChange={(e) => setIntervalMins(Number(e.target.value) || 15)}
+                      className="m3-input w-20 px-2.5 py-1.5 text-xs font-mono"
+                    />
+                    <span>{isDe ? 'Minuten' : 'minutes'}</span>
+                  </label>
+                )}
+                {(schedulePreset === 'daily' || schedulePreset === 'weekly') && (
+                  <>
+                    {schedulePreset === 'weekly' && (
+                      <select
+                        value={weeklyDow}
+                        onChange={(e) => setWeeklyDow(Number(e.target.value))}
+                        className="m3-input px-3 py-1.5 text-xs"
+                      >
+                        <option value={0}>{isDe ? 'Sonntag' : 'Sunday'}</option>
+                        <option value={1}>{isDe ? 'Montag' : 'Monday'}</option>
+                        <option value={2}>{isDe ? 'Dienstag' : 'Tuesday'}</option>
+                        <option value={3}>{isDe ? 'Mittwoch' : 'Wednesday'}</option>
+                        <option value={4}>{isDe ? 'Donnerstag' : 'Thursday'}</option>
+                        <option value={5}>{isDe ? 'Freitag' : 'Friday'}</option>
+                        <option value={6}>{isDe ? 'Samstag' : 'Saturday'}</option>
+                      </select>
+                    )}
+                    <label className="inline-flex items-center gap-1.5">
+                      <span>{isDe ? 'Uhrzeit (UTC):' : 'Time (UTC):'}</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={23}
+                        value={dailyHour}
+                        onChange={(e) => setDailyHour(Number(e.target.value) || 0)}
+                        className="m3-input w-16 px-2.5 py-1.5 text-xs font-mono"
+                      />
+                      <span>:</span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={59}
+                        value={dailyMin}
+                        onChange={(e) => setDailyMin(Number(e.target.value) || 0)}
+                        className="m3-input w-16 px-2.5 py-1.5 text-xs font-mono"
+                      />
+                    </label>
+                  </>
+                )}
+                {schedulePreset === 'cron' && (
+                  <input
+                    value={customCron}
+                    onChange={(e) => setCustomCron(e.target.value)}
+                    placeholder="0 3 * * 0"
+                    className="m3-input w-48 px-3 py-1.5 text-xs font-mono"
+                  />
+                )}
+                <span className="font-mono opacity-60">cron: {computeCronExpr()}</span>
+              </div>
+
+              <textarea
+                rows={3}
+                value={jobCommand}
+                onChange={(e) => setJobCommand(e.target.value)}
+                placeholder={isDe ? 'Befehl oder Skript…' : 'Command or script…'}
+                className="m3-input w-full px-3.5 py-2 text-xs font-mono"
+                required
+              />
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-center">
+                <input
+                  value={jobTags}
+                  onChange={(e) => setJobTags(e.target.value)}
+                  placeholder={isDe ? 'Ziel-Tags (leer = alle)' : 'Target tags (empty = all)'}
+                  className="m3-input px-3.5 py-2 text-xs font-mono"
+                />
+                <select
+                  value={jobSiteId}
+                  onChange={(e) => setJobSiteId(e.target.value)}
+                  className="m3-input px-3 py-2 text-xs"
+                >
+                  <option value="">{isDe ? 'Alle Standorte' : 'All Sites'}</option>
+                  {sites.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))}
+                </select>
+                <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={runIfOffline}
+                    onChange={(e) => setRunIfOffline(e.target.checked)}
+                  />
+                  <span>
+                    {isDe
+                      ? 'Nachholen, sobald Gerät wieder online ist'
+                      : 'Run when back online (Offline Queue)'}
+                  </span>
+                </label>
+              </div>
+
+              <div className="flex justify-end">
+                <button type="submit" className="m3-btn-filled px-5 py-2 text-xs">
+                  {isDe ? 'Task planen' : 'Schedule Task'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* Jobs List */}
+          <div className="space-y-2.5">
+            {jobs.map((j) => (
+              <div
+                key={j.id}
+                className="m3-card p-4 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-bold">{j.name}</span>
+                    <code
+                      className="text-[11px] font-mono px-2 py-0.5 rounded-full"
+                      style={{
+                        background: 'var(--md-primary-container)',
+                        color: 'var(--md-on-primary-container)',
+                      }}
+                    >
+                      {j.cron_expr}
+                    </code>
+                    {j.run_if_offline && (
+                      <span
+                        className="text-[10px] font-semibold px-2 py-0.5 rounded-full"
+                        style={{ background: 'var(--md-surface-container)' }}
+                      >
+                        {isDe ? 'Offline-Queue aktiv' : 'Run when back online'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] font-mono opacity-75 truncate max-w-2xl">
+                    {j.command.split('\n')[0]}
+                  </div>
+                  {j.last_status && (
+                    <div className="text-[11px] opacity-70">
+                      {isDe ? 'Letzter Lauf:' : 'Last run:'} {j.last_status}
+                    </div>
+                  )}
+                </div>
+
+                {userRole === 'admin' && (
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      onClick={async () => {
+                        const res = await api.runScheduledJobNow(j.id);
+                        onToast(
+                          isDe
+                            ? `Task an ${res.nodes} Gerät(e) übergeben.`
+                            : `Dispatched/queued for ${res.nodes} device(s).`
+                        );
+                        loadAll();
+                      }}
+                      className="m3-btn-tonal px-3 py-1.5 text-xs inline-flex items-center gap-1"
+                    >
+                      <Play className="w-3 h-3" /> {isDe ? 'Jetzt' : 'Run'}
+                    </button>
+                    <button
+                      onClick={async () => {
+                        await api.toggleScheduledJob(j.id, !j.enabled);
+                        loadAll();
+                      }}
+                      className="m3-btn-tonal p-1.5"
+                      title={j.enabled ? 'Pause' : 'Resume'}
+                    >
+                      {j.enabled ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+                    </button>
+                    <button
+                      onClick={async () => {
+                        await api.deleteScheduledJob(j.id);
+                        loadAll();
+                      }}
+                      className="m3-btn-tonal p-1.5"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                )}
+              </div>
             ))}
           </div>
         </div>
+      )}
 
-        {userRole === 'admin' && (
-          <div className="grid grid-cols-1 md:grid-cols-5 gap-2.5 items-end">
-            <input
-              value={jobName}
-              onChange={(e) => setJobName(e.target.value)}
-              placeholder="Job-Name (z. B. Docker Cleanup)"
-              className="m3-input px-3 py-2 text-xs"
-            />
-            <input
-              value={jobCron}
-              onChange={(e) => setJobCron(e.target.value)}
-              placeholder="0 3 * * 0"
-              className="m3-input px-3 py-2 text-xs font-mono"
-            />
-            <input
-              value={jobTags}
-              onChange={(e) => setJobTags(e.target.value)}
-              placeholder="Tags (z. B. homelab)"
-              className="m3-input px-3 py-2 text-xs font-mono"
-            />
-            <input
-              value={jobCommand}
-              onChange={(e) => setJobCommand(e.target.value)}
-              placeholder="Shell-Befehl…"
-              className="m3-input px-3 py-2 text-xs font-mono"
-            />
-            <button
-              onClick={async () => {
-                if (!jobName.trim() || !jobCommand.trim()) {
-                  return onToast('Name und Befehl erforderlich.');
-                }
-                try {
-                  await api.createScheduledJob({
-                    name: jobName.trim(),
-                    cron_expr: jobCron.trim(),
-                    command: jobCommand.trim(),
-                    target_tags: jobTags
-                      .split(',')
-                      .map((s) => s.trim())
-                      .filter(Boolean),
-                  });
-                  setJobName('');
-                  setJobTags('');
-                  onToast('Cron-Job angelegt.');
-                  loadAll();
-                } catch (err) {
-                  onToast(err instanceof Error ? err.message : 'Cron-Job fehlgeschlagen');
-                }
-              }}
-              className="m3-btn-filled px-4 py-2 text-xs inline-flex items-center justify-center gap-1.5"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Cron anlegen
+      {/* TAB 4: OFFLINE QUEUE */}
+      {tab === 'queue' && (
+        <div className="m3-card p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-base font-bold">
+                {isDe ? 'Offline-Warteschlange (Run when back online)' : 'Pending Offline Queue'}
+              </h2>
+              <p className="text-xs" style={{ color: 'var(--md-on-surface-muted)' }}>
+                {isDe
+                  ? 'Diese Skripte und Tasks werden automatisch ausgeführt, sobald sich das Zielgerät wieder verbindet.'
+                  : 'These scripts and tasks automatically execute the moment the target device reconnects.'}
+              </p>
+            </div>
+            <button onClick={loadAll} className="m3-btn-tonal p-2">
+              <RefreshCw className="w-3.5 h-3.5" />
             </button>
           </div>
-        )}
 
-        {jobs.length > 0 && (
-          <div className="rounded-2xl border overflow-x-auto" style={{ borderColor: 'var(--md-outline-variant)' }}>
-            <table className="w-full text-left text-xs font-mono">
-              <thead
-                className="text-[10px] uppercase"
-                style={{
-                  background: 'var(--md-surface-container)',
-                  color: 'var(--md-on-surface-variant)',
-                }}
-              >
-                <tr>
-                  <th className="px-4 py-2.5">Job</th>
-                  <th className="px-4 py-2.5">Zeitplan</th>
-                  <th className="px-4 py-2.5">Ziel-Tags</th>
-                  <th className="px-4 py-2.5">Befehl</th>
-                  <th className="px-4 py-2.5">Letzter Lauf</th>
-                  <th className="px-4 py-2.5 text-right">Aktionen</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y" style={{ borderColor: 'var(--md-outline-variant)' }}>
-                {jobs.map((job) => (
-                  <tr key={job.id} className="hover:bg-[var(--md-surface-low)]">
-                    <td className="px-4 py-2.5 font-sans font-semibold">{job.name}</td>
-                    <td className="px-4 py-2.5" style={{ color: 'var(--md-primary)' }}>
-                      {job.cron_expr}
-                    </td>
-                    <td className="px-4 py-2.5">
-                      {job.target_tags.length > 0 ? job.target_tags.join(', ') : 'Alle'}
-                    </td>
-                    <td className="px-4 py-2.5 max-w-[200px] truncate opacity-80">{job.command}</td>
-                    <td className="px-4 py-2.5 text-[10px]" style={{ color: 'var(--md-on-surface-muted)' }}>
-                      {job.last_run_at
-                        ? `${new Date(job.last_run_at).toLocaleString()} (${job.last_status ?? 'ok'})`
-                        : 'noch nie'}
-                    </td>
-                    <td className="px-4 py-2.5 text-right whitespace-nowrap space-x-1">
-                      {userRole !== 'viewer' && (
-                        <button
-                          onClick={async () => {
-                            const res = await api.runScheduledJobNow(job.id);
-                            onToast(`Cron-Job gestartet (${res.nodes} Online-Nodes).`);
-                            loadAll();
-                          }}
-                          className="m3-btn-tonal p-1.5"
-                          title="Jetzt ausführen"
-                        >
-                          <Play className="w-3 h-3" />
-                        </button>
-                      )}
-                      {userRole === 'admin' && (
-                        <>
-                          <button
-                            onClick={async () => {
-                              await api.toggleScheduledJob(job.id, !job.enabled);
-                              loadAll();
-                            }}
-                            className="m3-btn-tonal p-1.5"
-                            title={job.enabled ? 'Pausieren' : 'Aktivieren'}
-                          >
-                            {job.enabled ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
-                          </button>
-                          <button
-                            onClick={async () => {
-                              await api.deleteScheduledJob(job.id);
-                              loadAll();
-                            }}
-                            className="m3-btn-danger p-1.5"
-                            title="Löschen"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
+          {queue.length === 0 ? (
+            <div
+              className="p-6 rounded-2xl text-center text-xs"
+              style={{
+                background: 'var(--md-surface-container)',
+                color: 'var(--md-on-surface-muted)',
+              }}
+            >
+              {isDe
+                ? 'Keine ausstehenden Offline-Tasks in der Warteschlange.'
+                : 'No pending offline tasks in the queue.'}
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {queue.map((item) => (
+                <div
+                  key={item.id}
+                  className="px-4 py-3 rounded-2xl flex flex-wrap items-center justify-between gap-3"
+                  style={{ background: 'var(--md-surface-container)' }}
+                >
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-2 text-xs font-bold">
+                      <span className="font-mono">{item.hostname ?? item.node_id.slice(0, 8)}</span>
+                      <span className="opacity-40">·</span>
+                      <span>{item.label || 'Queued Script'}</span>
+                      <span
+                        className="text-[10px] font-mono px-2 py-0.5 rounded-full"
+                        style={{ background: 'var(--md-warn-container)', color: 'var(--md-warn)' }}
+                      >
+                        PENDING
+                      </span>
+                    </div>
+                    <div className="text-[11px] font-mono opacity-75 truncate max-w-2xl">
+                      [{item.shell}] {item.command.split('\n')[0]}
+                    </div>
+                  </div>
+                  {userRole !== 'viewer' && (
+                    <button
+                      onClick={async () => {
+                        await api.cancelPendingTask(item.id);
+                        onToast(isDe ? 'Task aus Queue entfernt.' : 'Cancelled pending task.');
+                        loadAll();
+                      }}
+                      className="m3-btn-tonal px-3 py-1.5 text-xs inline-flex items-center gap-1"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>{t('common.cancel')}</span>
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

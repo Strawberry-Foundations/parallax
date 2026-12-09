@@ -220,6 +220,10 @@ pub fn spawn_alert_evaluator(state: AppState) {
                                     .send(ControlMessage::RunScript {
                                         run_id,
                                         command: cmd.clone(),
+                                        shell: None,
+                                        args: Vec::new(),
+                                        env_vars: Vec::new(),
+                                        timeout_secs: Some(120),
                                     })
                                     .await
                                     .is_ok()

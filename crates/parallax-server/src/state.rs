@@ -21,6 +21,7 @@ pub struct ScriptRunOutcome {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: i32,
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

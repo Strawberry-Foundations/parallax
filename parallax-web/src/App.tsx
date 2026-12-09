@@ -53,6 +53,7 @@ import {
 import { DockedDrawer, type DrawerSession } from './components/DockedDrawer';
 import { FilesView } from './components/FilesView';
 import { NetworkDevicesView } from './components/NetworkDevicesView';
+import { NodeChecksPanel } from './components/NodeChecksPanel';
 import { ProcessServiceView } from './components/ProcessServiceView';
 import { ProfileView } from './components/ProfileView';
 import { RecordingsView } from './components/RecordingsView';
@@ -1285,6 +1286,8 @@ export default function App() {
           {route.kind === 'global' && route.section === 'scripts' && (
             <ScriptsView
               nodes={scopedNodes}
+              sites={sites}
+              activeSite={activeSite}
               userRole={user.role}
               initialSelectedIds={bulkScriptPreselect}
               onToast={showToast}
@@ -2096,6 +2099,9 @@ export default function App() {
                   </div>
                 </div>
               </div>
+
+              {/* Tactical RMM Discrete Monitoring Checks */}
+              <NodeChecksPanel node={activeNode} userRole={user.role} onToast={showToast} />
             </div>
           )}
 

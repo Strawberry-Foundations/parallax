@@ -139,6 +139,11 @@ export interface ScheduledJobRecord {
   script_id: string | null;
   target_tags: string[];
   target_node_ids: string[];
+  site_id?: string | null;
+  run_if_offline?: boolean;
+  schedule_kind?: string;
+  shell?: string;
+  timeout_secs?: number;
   enabled: boolean;
   last_run_at: string | null;
   last_status: string | null;
@@ -279,11 +284,23 @@ export interface TerminalSessionSummary {
   pinned: boolean;
 }
 
+export interface ScriptEnvVar {
+  key: string;
+  value: string;
+  is_secret: boolean;
+}
+
 export interface ScriptRecord {
   id: string;
   name: string;
   description: string;
   content: string;
+  category: string;
+  shell: string;
+  default_args: string[];
+  env_vars: ScriptEnvVar[];
+  timeout_secs: number;
+  is_builtin: boolean;
   created_at: string;
 }
 
@@ -297,6 +314,50 @@ export interface ScriptRunRecord {
   stderr: string;
   started_at: string;
   ended_at: string | null;
+  duration_ms?: number | null;
+  status?: string;
+}
+
+export interface PendingTaskRecord {
+  id: string;
+  node_id: string;
+  hostname: string | null;
+  script_id: string | null;
+  job_id: string | null;
+  label: string;
+  command: string;
+  shell: string;
+  args: string[];
+  env_vars: ScriptEnvVar[];
+  timeout_secs: number;
+  status: string;
+  created_at: string;
+  dispatched_at: string | null;
+}
+
+export interface NodeCheckRecord {
+  id: string;
+  name: string;
+  check_type: 'service' | 'disk' | 'port' | 'script' | string;
+  node_id: string | null;
+  tag: string | null;
+  site_id: string | null;
+  target: string;
+  script_id: string | null;
+  warn_threshold: number;
+  crit_threshold: number;
+  interval_secs: number;
+  auto_restart: boolean;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface NodeCheckWithStatus extends NodeCheckRecord {
+  inherited_from: 'direct' | 'tag' | 'site' | 'global' | string;
+  status: 'pass' | 'warn' | 'fail' | 'unknown' | string;
+  message: string;
+  output: string;
+  checked_at: string | null;
 }
 
 export interface FileEntry {

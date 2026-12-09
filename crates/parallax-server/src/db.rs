@@ -3,8 +3,8 @@ use std::str::FromStr;
 use anyhow::Context;
 use chrono::{DateTime, Duration, Utc};
 use parallax_core::{
-    EnrollRequest, EnrollResponse, HostDetails, NodeSummary, ScriptRecord, ScriptRunRecord,
-    SiteSummary, TerminalSessionSummary, TunnelPreset,
+    EnrollRequest, EnrollResponse, HostDetails, NodeSummary, ScriptEnvVar, ScriptRecord,
+    ScriptRunRecord, SiteSummary, TerminalSessionSummary, TunnelPreset,
 };
 use rand::RngCore;
 use serde::Serialize;
@@ -89,10 +89,66 @@ pub struct ScheduledJobRecord {
     pub script_id: Option<Uuid>,
     pub target_tags: Vec<String>,
     pub target_node_ids: Vec<String>,
+    pub site_id: Option<Uuid>,
+    pub run_if_offline: bool,
+    pub schedule_kind: String,
+    pub shell: String,
+    pub timeout_secs: u64,
     pub enabled: bool,
     pub last_run_at: Option<String>,
     pub last_status: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PendingTaskRecord {
+    pub id: Uuid,
+    pub node_id: Uuid,
+    pub hostname: Option<String>,
+    pub script_id: Option<Uuid>,
+    pub job_id: Option<Uuid>,
+    pub label: String,
+    pub command: String,
+    pub shell: String,
+    pub args: Vec<String>,
+    pub env_vars: Vec<ScriptEnvVar>,
+    pub timeout_secs: u64,
+    pub status: String,
+    pub created_at: String,
+    pub dispatched_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeCheckRecord {
+    pub id: Uuid,
+    pub name: String,
+    /// `"service"`, `"disk"`, `"port"`, `"script"`
+    pub check_type: String,
+    pub node_id: Option<Uuid>,
+    pub tag: Option<String>,
+    pub site_id: Option<Uuid>,
+    /// Service name (e.g. `docker`), mountpoint (e.g. `/`), `host:port`, or shell command.
+    pub target: String,
+    pub script_id: Option<Uuid>,
+    pub warn_threshold: f64,
+    pub crit_threshold: f64,
+    pub interval_secs: i64,
+    pub auto_restart: bool,
+    pub enabled: bool,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NodeCheckWithStatus {
+    #[serde(flatten)]
+    pub check: NodeCheckRecord,
+    /// `"direct"`, `"tag"`, `"site"`, or `"global"`
+    pub inherited_from: String,
+    /// `"pass"`, `"warn"`, `"fail"`, `"unknown"`
+    pub status: String,
+    pub message: String,
+    pub output: String,
+    pub checked_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -435,6 +491,110 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     let _ = sqlx::query("ALTER TABLE network_devices ADD COLUMN site_id TEXT")
         .execute(pool)
         .await;
+
+    // Tactical RMM Script Library, Scheduled Tasks, Offline Queue & Checks migrations
+    let _ = sqlx::query("ALTER TABLE scripts ADD COLUMN category TEXT NOT NULL DEFAULT 'general'")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scripts ADD COLUMN shell TEXT NOT NULL DEFAULT 'bash'")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scripts ADD COLUMN default_args TEXT NOT NULL DEFAULT '[]'")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scripts ADD COLUMN env_vars TEXT NOT NULL DEFAULT '[]'")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scripts ADD COLUMN timeout_secs INTEGER NOT NULL DEFAULT 60")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scripts ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE script_runs ADD COLUMN duration_ms INTEGER")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE script_runs ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scheduled_jobs ADD COLUMN site_id TEXT")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scheduled_jobs ADD COLUMN run_if_offline INTEGER NOT NULL DEFAULT 1")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scheduled_jobs ADD COLUMN schedule_kind TEXT NOT NULL DEFAULT 'cron'")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scheduled_jobs ADD COLUMN shell TEXT NOT NULL DEFAULT 'bash'")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scheduled_jobs ADD COLUMN timeout_secs INTEGER NOT NULL DEFAULT 120")
+        .execute(pool)
+        .await;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS pending_tasks (
+            id TEXT PRIMARY KEY NOT NULL,
+            node_id TEXT NOT NULL,
+            script_id TEXT,
+            job_id TEXT,
+            label TEXT NOT NULL DEFAULT '',
+            command TEXT NOT NULL,
+            shell TEXT NOT NULL DEFAULT 'bash',
+            args_json TEXT NOT NULL DEFAULT '[]',
+            env_json TEXT NOT NULL DEFAULT '[]',
+            timeout_secs INTEGER NOT NULL DEFAULT 60,
+            status TEXT NOT NULL DEFAULT 'pending',
+            created_at TEXT NOT NULL,
+            dispatched_at TEXT
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS node_checks (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            check_type TEXT NOT NULL,
+            node_id TEXT,
+            tag TEXT,
+            site_id TEXT,
+            target TEXT NOT NULL,
+            script_id TEXT,
+            warn_threshold REAL NOT NULL DEFAULT 80.0,
+            crit_threshold REAL NOT NULL DEFAULT 90.0,
+            interval_secs INTEGER NOT NULL DEFAULT 300,
+            auto_restart INTEGER NOT NULL DEFAULT 0,
+            enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS check_results (
+            check_id TEXT NOT NULL,
+            node_id TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'unknown',
+            message TEXT NOT NULL DEFAULT '',
+            output TEXT NOT NULL DEFAULT '',
+            checked_at TEXT NOT NULL,
+            PRIMARY KEY (check_id, node_id)
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    seed_builtin_scripts(pool).await?;
 
     sqlx::query(
         r#"
@@ -1769,24 +1929,51 @@ pub async fn get_terminal_session_path(
     Ok(path)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_script(
     pool: &SqlitePool,
     name: &str,
     description: &str,
     content: &str,
+    category: &str,
+    shell: &str,
+    default_args: &[String],
+    env_vars: &[ScriptEnvVar],
+    timeout_secs: u64,
+    is_builtin: bool,
 ) -> anyhow::Result<ScriptRecord> {
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
+    let cat = if category.trim().is_empty() {
+        "general"
+    } else {
+        category.trim()
+    };
+    let sh = if shell.trim().is_empty() {
+        "bash"
+    } else {
+        shell.trim()
+    };
+    let args_json = serde_json::to_string(default_args)?;
+    let env_json = serde_json::to_string(env_vars)?;
+    let timeout = timeout_secs.clamp(5, 3600);
+
     sqlx::query(
         r#"
-        INSERT INTO scripts (id, name, description, content, created_at)
-        VALUES (?1, ?2, ?3, ?4, ?5)
+        INSERT INTO scripts (id, name, description, content, category, shell, default_args, env_vars, timeout_secs, is_builtin, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
         "#,
     )
     .bind(id.to_string())
     .bind(name)
     .bind(description)
     .bind(content)
+    .bind(cat)
+    .bind(sh)
+    .bind(args_json)
+    .bind(env_json)
+    .bind(timeout as i64)
+    .bind(if is_builtin { 1i64 } else { 0i64 })
     .bind(&now)
     .execute(pool)
     .await?;
@@ -1796,13 +1983,69 @@ pub async fn create_script(
         name: name.to_string(),
         description: description.to_string(),
         content: content.to_string(),
+        category: cat.to_string(),
+        shell: sh.to_string(),
+        default_args: default_args.to_vec(),
+        env_vars: env_vars.to_vec(),
+        timeout_secs: timeout,
+        is_builtin,
         created_at: now,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+pub async fn update_script(
+    pool: &SqlitePool,
+    script_id: Uuid,
+    name: &str,
+    description: &str,
+    content: &str,
+    category: &str,
+    shell: &str,
+    default_args: &[String],
+    env_vars: &[ScriptEnvVar],
+    timeout_secs: u64,
+) -> anyhow::Result<bool> {
+    let args_json = serde_json::to_string(default_args)?;
+    let env_json = serde_json::to_string(env_vars)?;
+    let timeout = timeout_secs.clamp(5, 3600);
+    let res = sqlx::query(
+        r#"
+        UPDATE scripts
+        SET name = ?1, description = ?2, content = ?3, category = ?4, shell = ?5,
+            default_args = ?6, env_vars = ?7, timeout_secs = ?8
+        WHERE id = ?9
+        "#,
+    )
+    .bind(name)
+    .bind(description)
+    .bind(content)
+    .bind(category)
+    .bind(shell)
+    .bind(args_json)
+    .bind(env_json)
+    .bind(timeout as i64)
+    .bind(script_id.to_string())
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn delete_script(pool: &SqlitePool, script_id: Uuid) -> anyhow::Result<bool> {
+    let res = sqlx::query("DELETE FROM scripts WHERE id = ?1")
+        .bind(script_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
 pub async fn list_scripts(pool: &SqlitePool) -> anyhow::Result<Vec<ScriptRecord>> {
     let rows = sqlx::query(
-        "SELECT id, name, description, content, created_at FROM scripts ORDER BY created_at DESC",
+        r#"
+        SELECT id, name, description, content, category, shell, default_args, env_vars, timeout_secs, is_builtin, created_at
+        FROM scripts
+        ORDER BY is_builtin ASC, category ASC, created_at DESC
+        "#,
     )
     .fetch_all(pool)
     .await?;
@@ -1810,15 +2053,30 @@ pub async fn list_scripts(pool: &SqlitePool) -> anyhow::Result<Vec<ScriptRecord>
     let mut scripts = Vec::with_capacity(rows.len());
     for row in rows {
         let id_str: String = row.try_get("id")?;
+        let args_json: String = row.try_get("default_args").unwrap_or_else(|_| "[]".to_string());
+        let env_json: String = row.try_get("env_vars").unwrap_or_else(|_| "[]".to_string());
+        let timeout: i64 = row.try_get("timeout_secs").unwrap_or(60);
+        let builtin: i64 = row.try_get("is_builtin").unwrap_or(0);
         scripts.push(ScriptRecord {
             id: Uuid::parse_str(&id_str)?,
             name: row.try_get("name")?,
             description: row.try_get("description")?,
             content: row.try_get("content")?,
+            category: row.try_get("category").unwrap_or_else(|_| "general".to_string()),
+            shell: row.try_get("shell").unwrap_or_else(|_| "bash".to_string()),
+            default_args: serde_json::from_str(&args_json).unwrap_or_default(),
+            env_vars: serde_json::from_str(&env_json).unwrap_or_default(),
+            timeout_secs: timeout.max(5) as u64,
+            is_builtin: builtin != 0,
             created_at: row.try_get("created_at")?,
         });
     }
     Ok(scripts)
+}
+
+pub async fn get_script(pool: &SqlitePool, script_id: Uuid) -> anyhow::Result<Option<ScriptRecord>> {
+    let all = list_scripts(pool).await?;
+    Ok(all.into_iter().find(|s| s.id == script_id))
 }
 
 pub async fn insert_script_run(
@@ -1831,8 +2089,8 @@ pub async fn insert_script_run(
     let now = Utc::now().to_rfc3339();
     sqlx::query(
         r#"
-        INSERT INTO script_runs (id, script_id, node_id, command, started_at)
-        VALUES (?1, ?2, ?3, ?4, ?5)
+        INSERT INTO script_runs (id, script_id, node_id, command, started_at, status)
+        VALUES (?1, ?2, ?3, ?4, ?5, 'running')
         "#,
     )
     .bind(run_id.to_string())
@@ -1851,19 +2109,29 @@ pub async fn finish_script_run(
     exit_code: i32,
     stdout: &str,
     stderr: &str,
+    duration_ms: Option<u64>,
 ) -> anyhow::Result<String> {
     let now = Utc::now().to_rfc3339();
+    let status = if exit_code == 0 {
+        "completed"
+    } else if exit_code == 124 {
+        "timeout"
+    } else {
+        "failed"
+    };
     sqlx::query(
         r#"
         UPDATE script_runs
-        SET exit_code = ?1, stdout = ?2, stderr = ?3, ended_at = ?4
-        WHERE id = ?5
+        SET exit_code = ?1, stdout = ?2, stderr = ?3, ended_at = ?4, duration_ms = ?5, status = ?6
+        WHERE id = ?7
         "#,
     )
     .bind(exit_code)
     .bind(stdout)
     .bind(stderr)
     .bind(&now)
+    .bind(duration_ms.map(|d| d as i64))
+    .bind(status)
     .bind(run_id.to_string())
     .execute(pool)
     .await?;
@@ -1873,10 +2141,10 @@ pub async fn finish_script_run(
 pub async fn list_script_runs(pool: &SqlitePool) -> anyhow::Result<Vec<ScriptRunRecord>> {
     let rows = sqlx::query(
         r#"
-        SELECT id, script_id, node_id, command, exit_code, stdout, stderr, started_at, ended_at
+        SELECT id, script_id, node_id, command, exit_code, stdout, stderr, started_at, ended_at, duration_ms, status
         FROM script_runs
         ORDER BY started_at DESC
-        LIMIT 100
+        LIMIT 250
         "#,
     )
     .fetch_all(pool)
@@ -1887,16 +2155,27 @@ pub async fn list_script_runs(pool: &SqlitePool) -> anyhow::Result<Vec<ScriptRun
         let id_str: String = row.try_get("id")?;
         let script_id_str: Option<String> = row.try_get("script_id")?;
         let node_id_str: String = row.try_get("node_id")?;
+        let exit_code: Option<i32> = row.try_get("exit_code")?;
+        let status: String = row.try_get("status").unwrap_or_else(|_| {
+            match exit_code {
+                Some(0) => "completed".to_string(),
+                Some(124) => "timeout".to_string(),
+                Some(_) => "failed".to_string(),
+                None => "running".to_string(),
+            }
+        });
         runs.push(ScriptRunRecord {
             id: Uuid::parse_str(&id_str)?,
             script_id: script_id_str.and_then(|s| Uuid::parse_str(&s).ok()),
             node_id: Uuid::parse_str(&node_id_str)?,
             command: row.try_get("command")?,
-            exit_code: row.try_get("exit_code")?,
+            exit_code,
             stdout: row.try_get("stdout")?,
             stderr: row.try_get("stderr")?,
             started_at: row.try_get("started_at")?,
             ended_at: row.try_get("ended_at")?,
+            duration_ms: row.try_get("duration_ms").ok().flatten(),
+            status,
         });
     }
     Ok(runs)
@@ -2656,6 +2935,7 @@ pub async fn list_scheduled_jobs(pool: &SqlitePool) -> anyhow::Result<Vec<Schedu
     let rows = sqlx::query(
         r#"
         SELECT id, name, cron_expr, command, script_id, target_tags, target_node_ids,
+               site_id, run_if_offline, schedule_kind, shell, timeout_secs,
                enabled, last_run_at, last_status, created_at
         FROM scheduled_jobs
         ORDER BY created_at DESC
@@ -2668,9 +2948,12 @@ pub async fn list_scheduled_jobs(pool: &SqlitePool) -> anyhow::Result<Vec<Schedu
     for row in rows {
         let id_str: String = row.try_get("id")?;
         let sid_str: Option<String> = row.try_get("script_id").ok().flatten();
+        let site_str: Option<String> = row.try_get("site_id").ok().flatten();
         let tags_json: String = row.try_get("target_tags")?;
         let nids_json: String = row.try_get("target_node_ids")?;
         let enabled_int: i64 = row.try_get("enabled")?;
+        let offline_int: i64 = row.try_get("run_if_offline").unwrap_or(1);
+        let timeout: i64 = row.try_get("timeout_secs").unwrap_or(120);
         jobs.push(ScheduledJobRecord {
             id: Uuid::parse_str(&id_str)?,
             name: row.try_get("name")?,
@@ -2679,6 +2962,13 @@ pub async fn list_scheduled_jobs(pool: &SqlitePool) -> anyhow::Result<Vec<Schedu
             script_id: sid_str.and_then(|s| Uuid::parse_str(&s).ok()),
             target_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
             target_node_ids: serde_json::from_str(&nids_json).unwrap_or_default(),
+            site_id: site_str.and_then(|s| Uuid::parse_str(&s).ok()),
+            run_if_offline: offline_int != 0,
+            schedule_kind: row
+                .try_get("schedule_kind")
+                .unwrap_or_else(|_| "cron".to_string()),
+            shell: row.try_get("shell").unwrap_or_else(|_| "bash".to_string()),
+            timeout_secs: timeout.max(5) as u64,
             enabled: enabled_int != 0,
             last_run_at: row.try_get("last_run_at")?,
             last_status: row.try_get("last_status")?,
@@ -2688,6 +2978,7 @@ pub async fn list_scheduled_jobs(pool: &SqlitePool) -> anyhow::Result<Vec<Schedu
     Ok(jobs)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_scheduled_job(
     pool: &SqlitePool,
     name: &str,
@@ -2696,17 +2987,33 @@ pub async fn create_scheduled_job(
     script_id: Option<Uuid>,
     target_tags: &[String],
     target_node_ids: &[String],
+    site_id: Option<Uuid>,
+    run_if_offline: bool,
+    schedule_kind: &str,
+    shell: &str,
+    timeout_secs: u64,
 ) -> anyhow::Result<ScheduledJobRecord> {
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     let tags_json = serde_json::to_string(target_tags)?;
     let nids_json = serde_json::to_string(target_node_ids)?;
+    let kind = if schedule_kind.trim().is_empty() {
+        "cron"
+    } else {
+        schedule_kind.trim()
+    };
+    let sh = if shell.trim().is_empty() {
+        "bash"
+    } else {
+        shell.trim()
+    };
+    let timeout = timeout_secs.clamp(5, 3600);
 
     sqlx::query(
         r#"
         INSERT INTO scheduled_jobs
-            (id, name, cron_expr, command, script_id, target_tags, target_node_ids, enabled, created_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
+            (id, name, cron_expr, command, script_id, target_tags, target_node_ids, site_id, run_if_offline, schedule_kind, shell, timeout_secs, enabled, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13)
         "#,
     )
     .bind(id.to_string())
@@ -2716,6 +3023,11 @@ pub async fn create_scheduled_job(
     .bind(script_id.map(|u| u.to_string()))
     .bind(tags_json)
     .bind(nids_json)
+    .bind(site_id.map(|u| u.to_string()))
+    .bind(if run_if_offline { 1i64 } else { 0i64 })
+    .bind(kind)
+    .bind(sh)
+    .bind(timeout as i64)
     .bind(&now)
     .execute(pool)
     .await?;
@@ -2728,6 +3040,11 @@ pub async fn create_scheduled_job(
         script_id,
         target_tags: target_tags.to_vec(),
         target_node_ids: target_node_ids.to_vec(),
+        site_id,
+        run_if_offline,
+        schedule_kind: kind.to_string(),
+        shell: sh.to_string(),
+        timeout_secs: timeout,
         enabled: true,
         last_run_at: None,
         last_status: None,
@@ -2769,4 +3086,448 @@ pub async fn delete_scheduled_job(pool: &SqlitePool, job_id: Uuid) -> anyhow::Re
         .execute(pool)
         .await?;
     Ok(res.rows_affected() > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Tactical RMM Script Presets (seeded idempotently on DB init)
+// ---------------------------------------------------------------------------
+
+async fn seed_builtin_scripts(pool: &SqlitePool) -> anyhow::Result<()> {
+    let already: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scripts WHERE is_builtin = 1")
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
+    if already > 0 {
+        return Ok(());
+    }
+
+    let builtins: &[(&str, &str, &str, &str, u64, &str)] = &[
+        (
+            "System-Diagnose (Full Dump)",
+            "Zeigt Kernel, Uptime, CPU/RAM-Auslastung, Mountpoints und letzte Kernel-Fehler.",
+            "diagnostics",
+            "bash",
+            30,
+            "echo '=== HOST & KERNEL ==='\nuname -a\nuptime\necho '\n=== MEMORY ==='\nfree -h\necho '\n=== DISK ==='\ndf -hT -x tmpfs -x devtmpfs\necho '\n=== TOP 8 CPU ==='\nps -eo pid,ppid,cmd,%mem,%cpu --sort=-%cpu | head -n 9",
+        ),
+        (
+            "Disk-Space Top 15",
+            "Findet die größten Verzeichnisse unter /var und /home.",
+            "diagnostics",
+            "bash",
+            60,
+            "du -xh --max-depth=2 /var /home 2>/dev/null | sort -rh | head -n 15",
+        ),
+        (
+            "Failed Systemd Services",
+            "Listet fehlgeschlagene systemd-Units inkl. Exit-Status auf (Exit 1 wenn Fehler vorhanden).",
+            "diagnostics",
+            "bash",
+            30,
+            "FAILED=$(systemctl --failed --no-legend --no-pager 2>/dev/null || true)\nif [ -z \"$FAILED\" ]; then\n  echo 'OK: No failed systemd units.'\n  exit 0\nelse\n  echo \"$FAILED\"\n  exit 1\nfi",
+        ),
+        (
+            "Docker Cleanup (Prune)",
+            "Entfernt gestoppte Container, ungenutzte Images, Netzwerke und Build-Cache.",
+            "maintenance",
+            "bash",
+            300,
+            "if ! command -v docker >/dev/null 2>&1; then\n  echo 'Docker not installed.'\n  exit 0\nfi\ndocker system prune -af --volumes\ndocker system df",
+        ),
+        (
+            "DNS-Cache flushen",
+            "Leert den lokalen systemd-resolved / nscd DNS-Cache und zeigt DNS-Statistiken.",
+            "maintenance",
+            "bash",
+            30,
+            "if command -v resolvectl >/dev/null 2>&1; then\n  resolvectl flush-caches && resolvectl statistics\nelif command -v systemd-resolve >/dev/null 2>&1; then\n  systemd-resolve --flush-caches\nelse\n  echo 'No systemd-resolved detected.'\nfi",
+        ),
+        (
+            "Security: Offene Ports & SSH-Logins",
+            "Zeigt lauschende TCP/UDP-Sockets sowie die letzten 10 angemeldeten SSH-Sitzungen.",
+            "security",
+            "bash",
+            30,
+            "echo '=== LISTENING SOCKETS ==='\nss -tulpen 2>/dev/null || netstat -tulpen\necho '\n=== RECENT LOGINS ==='\nlast -n 10",
+        ),
+        (
+            "Pending Reboot Check",
+            "Prüft unter Debian/Ubuntu/RHEL, ob ein Neustart nach Kernel-/Lib-Updates aussteht (Exit 1 = Reboot nötig).",
+            "maintenance",
+            "bash",
+            30,
+            "if [ -f /var/run/reboot-required ]; then\n  echo 'REBOOT REQUIRED:'\n  cat /var/run/reboot-required.pkgs 2>/dev/null || true\n  exit 1\nelif command -v needs-restarting >/dev/null 2>&1 && ! needs-restarting -r >/dev/null 2>&1; then\n  echo 'REBOOT REQUIRED (needs-restarting)'\n  exit 1\nelse\n  echo 'OK: No reboot required.'\n  exit 0\nfi",
+        ),
+        (
+            "HTTP Endpoint Health Check (Python)",
+            "Prüft eine URL (Standard: http://127.0.0.1:80 oder $CHECK_URL) und liefert Exit 0/2.",
+            "diagnostics",
+            "python3",
+            30,
+            "import os, sys, urllib.request\nurl = os.environ.get('CHECK_URL') or (sys.argv[1] if len(sys.argv) > 1 else 'http://127.0.0.1:80')\ntry:\n    with urllib.request.urlopen(url, timeout=5) as r:\n        print(f'OK {r.status} {url}')\n        sys.exit(0 if 200 <= r.status < 400 else 2)\nexcept Exception as e:\n    print(f'FAIL {url}: {e}', file=sys.stderr)\n    sys.exit(2)",
+        ),
+    ];
+
+    for (name, desc, cat, shell, timeout, content) in builtins {
+        let _ = create_script(pool, name, desc, content, cat, shell, &[], &[], *timeout, true).await;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Pending Tasks / Offline Queue ("Run when back online")
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub async fn enqueue_pending_task(
+    pool: &SqlitePool,
+    node_id: Uuid,
+    script_id: Option<Uuid>,
+    job_id: Option<Uuid>,
+    label: &str,
+    command: &str,
+    shell: &str,
+    args: &[String],
+    env_vars: &[ScriptEnvVar],
+    timeout_secs: u64,
+) -> anyhow::Result<PendingTaskRecord> {
+    let id = Uuid::new_v4();
+    let now = Utc::now().to_rfc3339();
+    let args_json = serde_json::to_string(args)?;
+    let env_json = serde_json::to_string(env_vars)?;
+    let sh = if shell.trim().is_empty() { "bash" } else { shell.trim() };
+    let timeout = timeout_secs.clamp(5, 3600);
+
+    sqlx::query(
+        r#"
+        INSERT INTO pending_tasks
+            (id, node_id, script_id, job_id, label, command, shell, args_json, env_json, timeout_secs, status, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'pending', ?11)
+        "#,
+    )
+    .bind(id.to_string())
+    .bind(node_id.to_string())
+    .bind(script_id.map(|u| u.to_string()))
+    .bind(job_id.map(|u| u.to_string()))
+    .bind(label)
+    .bind(command)
+    .bind(sh)
+    .bind(args_json)
+    .bind(env_json)
+    .bind(timeout as i64)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    Ok(PendingTaskRecord {
+        id,
+        node_id,
+        hostname: None,
+        script_id,
+        job_id,
+        label: label.to_string(),
+        command: command.to_string(),
+        shell: sh.to_string(),
+        args: args.to_vec(),
+        env_vars: env_vars.to_vec(),
+        timeout_secs: timeout,
+        status: "pending".to_string(),
+        created_at: now,
+        dispatched_at: None,
+    })
+}
+
+pub async fn list_pending_tasks(pool: &SqlitePool) -> anyhow::Result<Vec<PendingTaskRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT p.id, p.node_id, n.hostname, p.script_id, p.job_id, p.label, p.command,
+               p.shell, p.args_json, p.env_json, p.timeout_secs, p.status, p.created_at, p.dispatched_at
+        FROM pending_tasks p
+        LEFT JOIN nodes n ON n.id = p.node_id
+        WHERE p.status = 'pending'
+        ORDER BY p.created_at ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id_str: String = row.try_get("id")?;
+        let nid_str: String = row.try_get("node_id")?;
+        let sid_str: Option<String> = row.try_get("script_id").ok().flatten();
+        let jid_str: Option<String> = row.try_get("job_id").ok().flatten();
+        let args_json: String = row.try_get("args_json").unwrap_or_else(|_| "[]".to_string());
+        let env_json: String = row.try_get("env_json").unwrap_or_else(|_| "[]".to_string());
+        let timeout: i64 = row.try_get("timeout_secs").unwrap_or(60);
+        out.push(PendingTaskRecord {
+            id: Uuid::parse_str(&id_str)?,
+            node_id: Uuid::parse_str(&nid_str)?,
+            hostname: row.try_get("hostname").ok().flatten(),
+            script_id: sid_str.and_then(|s| Uuid::parse_str(&s).ok()),
+            job_id: jid_str.and_then(|s| Uuid::parse_str(&s).ok()),
+            label: row.try_get("label").unwrap_or_default(),
+            command: row.try_get("command")?,
+            shell: row.try_get("shell").unwrap_or_else(|_| "bash".to_string()),
+            args: serde_json::from_str(&args_json).unwrap_or_default(),
+            env_vars: serde_json::from_str(&env_json).unwrap_or_default(),
+            timeout_secs: timeout.max(5) as u64,
+            status: row.try_get("status")?,
+            created_at: row.try_get("created_at")?,
+            dispatched_at: row.try_get("dispatched_at").ok().flatten(),
+        });
+    }
+    Ok(out)
+}
+
+pub async fn take_pending_tasks_for_node(
+    pool: &SqlitePool,
+    node_id: Uuid,
+) -> anyhow::Result<Vec<PendingTaskRecord>> {
+    let all = list_pending_tasks(pool).await?;
+    let matching: Vec<PendingTaskRecord> =
+        all.into_iter().filter(|t| t.node_id == node_id).collect();
+    if !matching.is_empty() {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE pending_tasks SET status = 'dispatched', dispatched_at = ?1 WHERE node_id = ?2 AND status = 'pending'",
+        )
+        .bind(now)
+        .bind(node_id.to_string())
+        .execute(pool)
+        .await?;
+    }
+    Ok(matching)
+}
+
+pub async fn cancel_pending_task(pool: &SqlitePool, task_id: Uuid) -> anyhow::Result<bool> {
+    let res = sqlx::query("DELETE FROM pending_tasks WHERE id = ?1")
+        .bind(task_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Tactical RMM Discrete Monitoring Checks (Service / Disk / Port / Script)
+// ---------------------------------------------------------------------------
+
+pub async fn list_checks(pool: &SqlitePool) -> anyhow::Result<Vec<NodeCheckRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, name, check_type, node_id, tag, site_id, target, script_id,
+               warn_threshold, crit_threshold, interval_secs, auto_restart, enabled, created_at
+        FROM node_checks
+        ORDER BY created_at DESC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut checks = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id_str: String = row.try_get("id")?;
+        let node_str: Option<String> = row.try_get("node_id").ok().flatten();
+        let site_str: Option<String> = row.try_get("site_id").ok().flatten();
+        let script_str: Option<String> = row.try_get("script_id").ok().flatten();
+        let auto_r: i64 = row.try_get("auto_restart").unwrap_or(0);
+        let en: i64 = row.try_get("enabled").unwrap_or(1);
+        checks.push(NodeCheckRecord {
+            id: Uuid::parse_str(&id_str)?,
+            name: row.try_get("name")?,
+            check_type: row.try_get("check_type")?,
+            node_id: node_str.and_then(|s| Uuid::parse_str(&s).ok()),
+            tag: row.try_get("tag").ok().flatten(),
+            site_id: site_str.and_then(|s| Uuid::parse_str(&s).ok()),
+            target: row.try_get("target")?,
+            script_id: script_str.and_then(|s| Uuid::parse_str(&s).ok()),
+            warn_threshold: row.try_get("warn_threshold").unwrap_or(80.0),
+            crit_threshold: row.try_get("crit_threshold").unwrap_or(90.0),
+            interval_secs: row.try_get("interval_secs").unwrap_or(300),
+            auto_restart: auto_r != 0,
+            enabled: en != 0,
+            created_at: row.try_get("created_at")?,
+        });
+    }
+    Ok(checks)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_check(
+    pool: &SqlitePool,
+    name: &str,
+    check_type: &str,
+    node_id: Option<Uuid>,
+    tag: Option<&str>,
+    site_id: Option<Uuid>,
+    target: &str,
+    script_id: Option<Uuid>,
+    warn_threshold: f64,
+    crit_threshold: f64,
+    interval_secs: i64,
+    auto_restart: bool,
+) -> anyhow::Result<NodeCheckRecord> {
+    let id = Uuid::new_v4();
+    let now = Utc::now().to_rfc3339();
+    let interval = interval_secs.clamp(30, 86400);
+    let clean_tag = tag.map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+
+    sqlx::query(
+        r#"
+        INSERT INTO node_checks
+            (id, name, check_type, node_id, tag, site_id, target, script_id, warn_threshold, crit_threshold, interval_secs, auto_restart, enabled, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13)
+        "#,
+    )
+    .bind(id.to_string())
+    .bind(name.trim())
+    .bind(check_type.trim())
+    .bind(node_id.map(|u| u.to_string()))
+    .bind(&clean_tag)
+    .bind(site_id.map(|u| u.to_string()))
+    .bind(target.trim())
+    .bind(script_id.map(|u| u.to_string()))
+    .bind(warn_threshold)
+    .bind(crit_threshold)
+    .bind(interval)
+    .bind(if auto_restart { 1i64 } else { 0i64 })
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    Ok(NodeCheckRecord {
+        id,
+        name: name.trim().to_string(),
+        check_type: check_type.trim().to_string(),
+        node_id,
+        tag: clean_tag,
+        site_id,
+        target: target.trim().to_string(),
+        script_id,
+        warn_threshold,
+        crit_threshold,
+        interval_secs: interval,
+        auto_restart,
+        enabled: true,
+        created_at: now,
+    })
+}
+
+pub async fn delete_check(pool: &SqlitePool, check_id: Uuid) -> anyhow::Result<bool> {
+    let _ = sqlx::query("DELETE FROM check_results WHERE check_id = ?1")
+        .bind(check_id.to_string())
+        .execute(pool)
+        .await;
+    let res = sqlx::query("DELETE FROM node_checks WHERE id = ?1")
+        .bind(check_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn set_check_enabled(
+    pool: &SqlitePool,
+    check_id: Uuid,
+    enabled: bool,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query("UPDATE node_checks SET enabled = ?1 WHERE id = ?2")
+        .bind(if enabled { 1i64 } else { 0i64 })
+        .bind(check_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn upsert_check_result(
+    pool: &SqlitePool,
+    check_id: Uuid,
+    node_id: Uuid,
+    status: &str,
+    message: &str,
+    output: &str,
+) -> anyhow::Result<()> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query(
+        r#"
+        INSERT INTO check_results (check_id, node_id, status, message, output, checked_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        ON CONFLICT(check_id, node_id) DO UPDATE SET
+            status = excluded.status,
+            message = excluded.message,
+            output = excluded.output,
+            checked_at = excluded.checked_at
+        "#,
+    )
+    .bind(check_id.to_string())
+    .bind(node_id.to_string())
+    .bind(status)
+    .bind(message)
+    .bind(output)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn list_node_checks_with_status(
+    pool: &SqlitePool,
+    node: &NodeSummary,
+) -> anyhow::Result<Vec<NodeCheckWithStatus>> {
+    let all_checks = list_checks(pool).await?;
+    let rows = sqlx::query(
+        "SELECT check_id, status, message, output, checked_at FROM check_results WHERE node_id = ?1",
+    )
+    .bind(node.id.to_string())
+    .fetch_all(pool)
+    .await?;
+
+    let mut results_map = std::collections::HashMap::new();
+    for row in rows {
+        let cid: String = row.try_get("check_id")?;
+        let status: String = row.try_get("status")?;
+        let message: String = row.try_get("message")?;
+        let output: String = row.try_get("output")?;
+        let checked_at: String = row.try_get("checked_at")?;
+        results_map.insert(cid, (status, message, output, checked_at));
+    }
+
+    let mut out = Vec::new();
+    for chk in all_checks {
+        let inherited_from = if chk.node_id == Some(node.id) {
+            "direct"
+        } else if chk.node_id.is_none()
+            && chk
+                .tag
+                .as_ref()
+                .map(|t| node.tags.iter().any(|nt| nt.eq_ignore_ascii_case(t)))
+                .unwrap_or(false)
+        {
+            "tag"
+        } else if chk.node_id.is_none()
+            && chk.tag.is_none()
+            && chk.site_id.is_some()
+            && chk.site_id == node.site_id.or(node.group_id)
+        {
+            "site"
+        } else if chk.node_id.is_none() && chk.tag.is_none() && chk.site_id.is_none() {
+            "global"
+        } else {
+            continue;
+        };
+
+        let (status, message, output, checked_at) = results_map
+            .get(&chk.id.to_string())
+            .map(|(s, m, o, c)| (s.clone(), m.clone(), o.clone(), Some(c.clone())))
+            .unwrap_or_else(|| ("unknown".to_string(), "Not evaluated yet".to_string(), String::new(), None));
+
+        out.push(NodeCheckWithStatus {
+            check: chk,
+            inherited_from: inherited_from.to_string(),
+            status,
+            message,
+            output,
+            checked_at,
+        });
+    }
+    Ok(out)
 }

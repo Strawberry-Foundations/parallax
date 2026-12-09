@@ -10,9 +10,12 @@ import type {
   FiringAlert,
   NetworkDeviceSnapshot,
   NetworkDeviceWithStatus,
+  NodeCheckRecord,
+  NodeCheckWithStatus,
   NodeGroup,
   NodeSparklineSeries,
   NodeSummary,
+  PendingTaskRecord,
   ProcessesAndServicesResponse,
   ReleaseArtifact,
   ReleaseManifest,
@@ -20,6 +23,7 @@ import type {
   Role,
   RoleDefinition,
   ScheduledJobRecord,
+  ScriptEnvVar,
   ScriptRecord,
   ScriptRunRecord,
   ServerSettings,
@@ -308,6 +312,11 @@ export const api = {
     script_id?: string | null;
     target_tags?: string[];
     target_node_ids?: string[];
+    site_id?: string | null;
+    run_if_offline?: boolean;
+    schedule_kind?: string;
+    shell?: string;
+    timeout_secs?: number;
   }) =>
     request<ScheduledJobRecord>('/api/v1/jobs', {
       method: 'POST',
@@ -348,16 +357,113 @@ export const api = {
     request<{ lines: string[] }>(`/api/v1/nodes/${nodeId}/logs?limit=${limit}`),
 
   listScripts: () => request<ScriptRecord[]>('/api/v1/scripts'),
-  createScript: (name: string, description: string, content: string) =>
+  createScript: (
+    name: string,
+    description: string,
+    content: string,
+    extra?: {
+      category?: string;
+      shell?: string;
+      default_args?: string[];
+      env_vars?: ScriptEnvVar[];
+      timeout_secs?: number;
+    }
+  ) =>
     request<ScriptRecord>('/api/v1/scripts', {
       method: 'POST',
-      body: JSON.stringify({ name, description, content }),
+      body: JSON.stringify({
+        name,
+        description,
+        content,
+        category: extra?.category ?? 'general',
+        shell: extra?.shell ?? 'bash',
+        default_args: extra?.default_args ?? [],
+        env_vars: extra?.env_vars ?? [],
+        timeout_secs: extra?.timeout_secs ?? 60,
+      }),
     }),
+  updateScript: (
+    scriptId: string,
+    payload: {
+      name: string;
+      description: string;
+      content: string;
+      category: string;
+      shell: string;
+      default_args: string[];
+      env_vars: ScriptEnvVar[];
+      timeout_secs: number;
+    }
+  ) =>
+    request<{ status: string }>(`/api/v1/scripts/${scriptId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  deleteScript: (scriptId: string) =>
+    request<{ status: string }>(`/api/v1/scripts/${scriptId}`, { method: 'DELETE' }),
   listScriptRuns: () => request<ScriptRunRecord[]>('/api/v1/scripts/runs'),
-  runBulkScript: (nodeIds: string[], command: string, scriptId?: string) =>
+  runBulkScript: (
+    nodeIds: string[],
+    command: string,
+    scriptId?: string,
+    options?: {
+      shell?: string;
+      args?: string[];
+      env_vars?: ScriptEnvVar[];
+      timeout_secs?: number;
+      queue_offline?: boolean;
+    }
+  ) =>
     request<ScriptRunRecord[]>('/api/v1/scripts/run', {
       method: 'POST',
-      body: JSON.stringify({ node_ids: nodeIds, command, script_id: scriptId ?? null }),
+      body: JSON.stringify({
+        node_ids: nodeIds,
+        command,
+        script_id: scriptId ?? null,
+        shell: options?.shell ?? null,
+        args: options?.args ?? [],
+        env_vars: options?.env_vars ?? [],
+        timeout_secs: options?.timeout_secs ?? null,
+        queue_offline: options?.queue_offline ?? false,
+      }),
+    }),
+
+  // Pending Offline Queue
+  listPendingQueue: () => request<PendingTaskRecord[]>('/api/v1/queue'),
+  cancelPendingTask: (taskId: string) =>
+    request<{ status: string }>(`/api/v1/queue/${taskId}`, { method: 'DELETE' }),
+
+  // Tactical RMM Monitoring Checks
+  listChecks: () => request<NodeCheckRecord[]>('/api/v1/checks'),
+  listNodeChecks: (nodeId: string) =>
+    request<NodeCheckWithStatus[]>(`/api/v1/nodes/${nodeId}/checks`),
+  createCheck: (payload: {
+    name: string;
+    check_type: 'service' | 'disk' | 'port' | 'script';
+    node_id?: string | null;
+    tag?: string | null;
+    site_id?: string | null;
+    target: string;
+    script_id?: string | null;
+    warn_threshold?: number;
+    crit_threshold?: number;
+    interval_secs?: number;
+    auto_restart?: boolean;
+  }) =>
+    request<NodeCheckRecord>('/api/v1/checks', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleCheck: (checkId: string, enabled: boolean) =>
+    request<{ status: string; enabled: boolean }>(`/api/v1/checks/${checkId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteCheck: (checkId: string) =>
+    request<{ status: string }>(`/api/v1/checks/${checkId}`, { method: 'DELETE' }),
+  runCheckNow: (checkId: string) =>
+    request<{ status: string; evaluated: number }>(`/api/v1/checks/${checkId}/run`, {
+      method: 'POST',
     }),
 
   listFiles: (nodeId: string, path: string) =>
