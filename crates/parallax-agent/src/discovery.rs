@@ -128,7 +128,7 @@ pub async fn scan_subnet(request_id: Uuid, subnet_cidr: Option<String>) -> Contr
 
     ips_seen.sort_by_key(|ip| {
         ip.split('.')
-            .last()
+            .next_back()
             .and_then(|o| o.parse::<u8>().ok())
             .unwrap_or(255)
     });
