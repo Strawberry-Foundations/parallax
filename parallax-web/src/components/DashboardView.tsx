@@ -61,7 +61,9 @@ export type DashboardGlobalSection =
   | 'replays'
   | 'users'
   | 'security'
-  | 'site-settings';
+  | 'site-settings'
+  | 'settings'
+  | 'profile';
 
 interface DashboardViewProps {
   user: AuthUser;

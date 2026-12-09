@@ -355,6 +355,17 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
 
     sqlx::query(
         r#"
+        CREATE TABLE IF NOT EXISTS server_settings (
+            key TEXT PRIMARY KEY NOT NULL,
+            value TEXT NOT NULL
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        r#"
         CREATE TABLE IF NOT EXISTS node_groups (
             id TEXT PRIMARY KEY NOT NULL,
             name TEXT NOT NULL UNIQUE,
@@ -2059,6 +2070,139 @@ pub async fn delete_ssh_key(pool: &SqlitePool, key_id: Uuid) -> anyhow::Result<b
         .execute(pool)
         .await?;
     Ok(res.rows_affected() > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Server Settings, User Profile Sessions/Keys & Online SQLite Backup
+// ---------------------------------------------------------------------------
+
+pub async fn get_setting(pool: &SqlitePool, key: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT value FROM server_settings WHERE key = ?1")
+        .bind(key)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten()
+}
+
+pub async fn set_setting(pool: &SqlitePool, key: &str, value: &str) -> anyhow::Result<()> {
+    sqlx::query(
+        r#"
+        INSERT INTO server_settings (key, value) VALUES (?1, ?2)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        "#,
+    )
+    .bind(key)
+    .bind(value)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_bool_setting(pool: &SqlitePool, key: &str, default: bool) -> bool {
+    match get_setting(pool, key).await.as_deref() {
+        Some("true") | Some("1") => true,
+        Some("false") | Some("0") => false,
+        _ => default,
+    }
+}
+
+pub async fn get_i64_setting(pool: &SqlitePool, key: &str, default: i64) -> i64 {
+    get_setting(pool, key)
+        .await
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(default)
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SessionInfo {
+    pub token_prefix: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub ip_address: Option<String>,
+    pub current: bool,
+}
+
+pub async fn list_user_sessions(
+    pool: &SqlitePool,
+    user_id: Uuid,
+    current_token_hash: Option<&str>,
+) -> anyhow::Result<Vec<SessionInfo>> {
+    let now = Utc::now().to_rfc3339();
+    let rows = sqlx::query(
+        r#"
+        SELECT token_hash, created_at, expires_at, ip_address
+        FROM sessions
+        WHERE user_id = ?1 AND expires_at > ?2
+        ORDER BY created_at DESC
+        "#,
+    )
+    .bind(user_id.to_string())
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+
+    let mut list = Vec::with_capacity(rows.len());
+    for row in rows {
+        let th: String = row.try_get("token_hash")?;
+        let current = current_token_hash.map(|c| c == th).unwrap_or(false);
+        list.push(SessionInfo {
+            token_prefix: th.chars().take(12).collect(),
+            created_at: row.try_get("created_at")?,
+            expires_at: row.try_get("expires_at")?,
+            ip_address: row.try_get("ip_address")?,
+            current,
+        });
+    }
+    Ok(list)
+}
+
+pub async fn revoke_other_user_sessions(
+    pool: &SqlitePool,
+    user_id: Uuid,
+    keep_token_hash: Option<&str>,
+) -> anyhow::Result<u64> {
+    let res = if let Some(keep) = keep_token_hash {
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2")
+            .bind(user_id.to_string())
+            .bind(keep)
+            .execute(pool)
+            .await?
+    } else {
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?1")
+            .bind(user_id.to_string())
+            .execute(pool)
+            .await?
+    };
+    Ok(res.rows_affected())
+}
+
+pub async fn list_user_api_keys(
+    pool: &SqlitePool,
+    user_id: Uuid,
+) -> anyhow::Result<Vec<ApiKeyRecord>> {
+    let all = list_api_keys(pool).await?;
+    Ok(all.into_iter().filter(|k| k.user_id == user_id).collect())
+}
+
+pub async fn delete_user_api_key(
+    pool: &SqlitePool,
+    user_id: Uuid,
+    key_id: Uuid,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query("DELETE FROM api_keys WHERE id = ?1 AND user_id = ?2")
+        .bind(key_id.to_string())
+        .bind(user_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn vacuum_backup_to(pool: &SqlitePool, dest_path: &std::path::Path) -> anyhow::Result<()> {
+    let escaped = dest_path.to_string_lossy().replace('\'', "''");
+    let query = format!("VACUUM INTO '{escaped}'");
+    sqlx::query(&query).execute(pool).await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

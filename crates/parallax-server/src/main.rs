@@ -4,6 +4,7 @@ mod db;
 mod netdev;
 mod ratelimit;
 mod recorder;
+mod releases;
 mod retention;
 mod routes;
 mod scheduler;
@@ -46,6 +47,18 @@ struct Args {
         default_value = "./data/recordings"
     )]
     recordings_dir: PathBuf,
+
+    /// Directory where self-hosted `parallax-agent` release binaries & manifest.json are stored.
+    #[arg(
+        long,
+        env = "PARALLAX_RELEASES_DIR",
+        default_value = "./data/releases"
+    )]
+    releases_dir: PathBuf,
+
+    /// Optional CI deploy token accepted by `POST /api/v1/releases/upload`.
+    #[arg(long, env = "PARALLAX_DEPLOY_TOKEN")]
+    deploy_token: Option<String>,
 
     /// Optional explicit enrollment token to ensure exists on startup.
     #[arg(long, env = "PARALLAX_BOOTSTRAP_TOKEN")]
@@ -118,7 +131,15 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let state = AppState::new(pool.clone(), public_url.clone(), args.recordings_dir, args.require_tls);
+    let state = AppState::new(
+        pool.clone(),
+        public_url.clone(),
+        args.recordings_dir,
+        args.releases_dir,
+        args.deploy_token,
+        args.retention_days,
+        args.require_tls,
+    );
     alerts::spawn_alert_evaluator(state.clone());
     netdev::spawn_network_device_poller(state.clone());
     scheduler::spawn_cron_scheduler(state.clone());

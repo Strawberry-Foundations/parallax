@@ -38,6 +38,7 @@ use crate::auth::{
 };
 use crate::db::{self, EnrollError};
 use crate::recorder::{read_decompressed_cast, AsciicastRecorder};
+use crate::releases;
 use crate::state::{
     ActionOutcome, ActiveTunnelEntry, ActiveTunnelInfo, AppState, ConnectedAgent,
     ContainersOutcome, ProcessesAndServicesOutcome, ScriptRunOutcome, SubnetScanOutcome,
@@ -49,20 +50,44 @@ struct WebAssets;
 
 pub fn router(state: AppState) -> Router {
     Router::new()
-        // Public health, enrollment & agent WebSocket
+        // Public health, enrollment, self-hosted agent downloads & agent WebSocket
         .route("/health", get(health))
         .route("/api/v1/enroll", post(enroll))
         .route("/ws/agent", get(ws_agent_handler))
         .route("/install.sh", get(install_script))
-        // Auth endpoints
+        .route("/install.ps1", get(install_ps1_script))
+        .route("/downloads/agent/{os}/{arch}", get(download_agent_binary))
+        // Auth & Profile endpoints
         .route("/api/v1/auth/status", get(auth_status))
         .route("/api/v1/auth/setup", post(auth_setup))
         .route("/api/v1/auth/login", post(auth_login))
         .route("/api/v1/auth/logout", post(auth_logout))
         .route("/api/v1/auth/me", get(auth_me))
+        .route("/api/v1/auth/profile", patch(patch_own_profile))
+        .route(
+            "/api/v1/auth/sessions",
+            get(get_own_sessions).delete(revoke_other_own_sessions),
+        )
+        .route(
+            "/api/v1/auth/my-api-keys",
+            get(get_own_api_keys).post(post_own_api_key),
+        )
+        .route(
+            "/api/v1/auth/my-api-keys/{key_id}",
+            delete(remove_own_api_key),
+        )
         .route("/api/v1/auth/2fa/setup", post(totp_setup))
         .route("/api/v1/auth/2fa/verify", post(totp_verify))
         .route("/api/v1/auth/2fa/disable", post(totp_disable))
+        // Self-hosted Agent Releases, Settings & Backup
+        .route("/api/v1/releases", get(get_releases))
+        .route("/api/v1/releases/upload", post(upload_release_artifact))
+        .route("/api/v1/releases/sync-github", post(sync_github_releases))
+        .route(
+            "/api/v1/settings",
+            get(get_server_settings).patch(patch_server_settings),
+        )
+        .route("/api/v1/backup/sqlite", get(download_sqlite_backup))
         // Protected admin/operator/viewer API
         .route("/api/v1/nodes", get(get_nodes))
         .route("/api/v1/nodes/history", get(get_all_nodes_history))
@@ -980,6 +1005,56 @@ async fn handle_agent_socket(
                                 {
                                     warn!(node_id = %node_id, "failed to send ServerWelcome: {err}");
                                     break;
+                                }
+
+                                // Auto-Update Policy: if enabled and this agent's version differs from
+                                // the server's hosted release for its (os, arch), push an automatic update.
+                                if db::get_bool_setting(&state.db, "auto_update_agents", false).await {
+                                    let os_key = releases::infer_os_from_os_info(&os_info);
+                                    if let Some(arch_key) = releases::normalize_arch(&arch) {
+                                        if let Some((art, _)) = releases::resolve_artifact_file(
+                                            &state.releases_dir,
+                                            os_key,
+                                            arch_key,
+                                        )
+                                        .await
+                                        {
+                                            if art.version != agent_version.trim_start_matches('v') {
+                                                let dl_url = format!(
+                                                    "{}/downloads/agent/{}/{}",
+                                                    state.public_url.trim_end_matches('/'),
+                                                    art.os,
+                                                    art.arch
+                                                );
+                                                info!(
+                                                    node_id = %node_id,
+                                                    hostname = %hostname,
+                                                    from = %agent_version,
+                                                    to = %art.version,
+                                                    "auto-update policy triggered for agent"
+                                                );
+                                                let upd = ControlMessage::AgentUpdate {
+                                                    download_url: dl_url,
+                                                    sha256: art.sha256.clone(),
+                                                    target_version: art.version.clone(),
+                                                };
+                                                if let Err(err) = write_control_message(&mut ctrl_write, &upd).await {
+                                                    warn!(node_id = %node_id, "failed to dispatch auto-update: {err}");
+                                                } else {
+                                                    db::write_audit_log(
+                                                        &state.db,
+                                                        None,
+                                                        "auto-update",
+                                                        "agent.auto_update_triggered",
+                                                        &hostname,
+                                                        None,
+                                                        &format!("{} -> {}", agent_version, art.version),
+                                                    )
+                                                    .await;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             ControlMessage::Telemetry(t) => {
@@ -3239,9 +3314,25 @@ if [[ "$OS" != "linux" ]]; then
 fi
 
 echo "==> Installing parallax-agent (${{OS}}/${{ARCH}}) from ${{SERVER_URL}}"
-DOWNLOAD_URL="${{SERVER_URL}}/downloads/parallax-agent-${{OS}}-${{ARCH}}"
-curl -fsSL "$DOWNLOAD_URL" -o "$INSTALL_BIN"
-chmod 0755 "$INSTALL_BIN"
+DOWNLOAD_URL="${{SERVER_URL}}/downloads/agent/${{OS}}/${{ARCH}}"
+TMP_BIN="${{INSTALL_BIN}}.tmp"
+HDR_FILE="$(mktemp)"
+curl -fsSL -D "$HDR_FILE" "$DOWNLOAD_URL" -o "$TMP_BIN"
+
+EXPECTED_SHA="$(awk -F': ' 'tolower($1)=="x-parallax-sha256" {{gsub("\r",""); print tolower($2)}}' "$HDR_FILE")"
+rm -f "$HDR_FILE"
+if [[ -n "$EXPECTED_SHA" ]] && command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL_SHA="$(sha256sum "$TMP_BIN" | awk '{{print tolower($1)}}')"
+  if [[ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]]; then
+    echo "SHA-256 checksum mismatch! expected=$EXPECTED_SHA actual=$ACTUAL_SHA" >&2
+    rm -f "$TMP_BIN"
+    exit 1
+  fi
+  echo "==> Verified SHA-256: ${{ACTUAL_SHA}}"
+fi
+
+chmod 0755 "$TMP_BIN"
+mv -f "$TMP_BIN" "$INSTALL_BIN"
 
 mkdir -p "$CONFIG_DIR"
 chmod 0700 "$CONFIG_DIR"
@@ -3295,6 +3386,559 @@ echo "==> parallax-agent installed and running!"
         script,
     )
         .into_response()
+}
+
+async fn install_ps1_script(
+    State(state): State<AppState>,
+    Query(query): Query<InstallQuery>,
+) -> Response {
+    if query.token.is_empty()
+        || !query
+            .token
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Invalid enrollment token format\n",
+        )
+            .into_response();
+    }
+
+    let server_url = state.public_url.trim_end_matches('/');
+    let token = &query.token;
+
+    let script = format!(
+        r#"$ErrorActionPreference = "Stop"
+$ServerUrl = "{server_url}"
+$EnrollToken = "{token}"
+$InstallDir = "$env:ProgramFiles\Parallax"
+$InstallBin = Join-Path $InstallDir "parallax-agent.exe"
+$TmpBin = "$InstallBin.tmp"
+
+New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+
+$DownloadUrl = "$ServerUrl/downloads/agent/windows/x86_64"
+Write-Host "==> Downloading parallax-agent from $DownloadUrl"
+$Resp = Invoke-WebRequest -Uri $DownloadUrl -OutFile $TmpBin -PassThru -UseBasicParsing
+$ExpectedSha = $Resp.Headers["X-Parallax-Sha256"]
+if ($ExpectedSha) {{
+  $ActualSha = (Get-FileHash -Path $TmpBin -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($ActualSha -ne $ExpectedSha.ToLowerInvariant()) {{
+    Remove-Item -Force $TmpBin
+    throw "SHA-256 mismatch! expected=$ExpectedSha actual=$ActualSha"
+  }}
+  Write-Host "==> Verified SHA-256: $ActualSha"
+}}
+Move-Item -Force $TmpBin $InstallBin
+
+$Hostname = $env:COMPUTERNAME
+$OsInfo = (Get-CimInstance Win32_OperatingSystem).Caption
+$Body = @{{
+  enrollment_token = $EnrollToken
+  hostname = $Hostname
+  os_info = $OsInfo
+  arch = "x86_64"
+}} | ConvertTo-Json
+
+Write-Host "==> Enrolling node '$Hostname'..."
+$EnrollResp = Invoke-RestMethod -Method Post -Uri "$ServerUrl/api/v1/enroll" -ContentType "application/json" -Body $Body
+$NodeToken = $EnrollResp.node_token
+
+$Action = New-ScheduledTaskAction -Execute $InstallBin -Argument "--server $ServerUrl --token $NodeToken"
+$Trigger = New-ScheduledTaskTrigger -AtStartup
+$Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+$Settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit (New-TimeSpan -Days 0)
+Register-ScheduledTask -TaskName "ParallaxAgent" -Action $Action -Trigger $Trigger -Principal $Principal -Settings $Settings -Force | Out-Null
+Start-ScheduledTask -TaskName "ParallaxAgent"
+Write-Host "==> parallax-agent installed and started!"
+"#
+    );
+
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        script,
+    )
+        .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Self-Hosted Releases, Server Settings, Backup & User Profile Endpoints
+// ---------------------------------------------------------------------------
+
+async fn download_agent_binary(
+    State(state): State<AppState>,
+    Path((os, arch)): Path<(String, String)>,
+) -> Response {
+    let Some((art, path)) = releases::resolve_artifact_file(&state.releases_dir, &os, &arch).await
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": format!("no agent binary hosted for {os}/{arch}; upload or sync from GitHub in Settings -> Agent Releases")
+            })),
+        )
+            .into_response();
+    };
+
+    match tokio::fs::read(&path).await {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/octet-stream".to_string()),
+                (
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{}\"", art.filename),
+                ),
+                (
+                    header::HeaderName::from_static("x-parallax-version"),
+                    art.version,
+                ),
+                (
+                    header::HeaderName::from_static("x-parallax-sha256"),
+                    art.sha256,
+                ),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn get_releases(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    let manifest = releases::load_manifest(&state.releases_dir).await;
+    let auto_update = db::get_bool_setting(&state.db, "auto_update_agents", false).await;
+    let github_repo = db::get_setting(&state.db, "github_repo").await.unwrap_or_default();
+    Json(serde_json::json!({
+        "manifest": manifest,
+        "auto_update_agents": auto_update,
+        "github_repo": github_repo,
+        "deploy_token_configured": state.deploy_token.is_some(),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct UploadReleaseQuery {
+    os: String,
+    arch: String,
+    version: String,
+}
+
+async fn upload_release_artifact(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(query): Query<UploadReleaseQuery>,
+    body: Bytes,
+) -> Response {
+    let actor_name;
+    let mut actor_id = None;
+
+    // 1. Check optional CI Deploy Token (for GitHub Actions)
+    let deploy_ok = state
+        .deploy_token
+        .as_deref()
+        .zip(extract_bearer(&headers))
+        .map(|(expected, provided)| !expected.is_empty() && expected == provided)
+        .unwrap_or(false);
+
+    if deploy_ok {
+        actor_name = "ci-deploy".to_string();
+    } else if let Some(user) = resolve_auth_user(&state, &headers).await {
+        if let Err(resp) = user.require(Role::Admin) {
+            return resp;
+        }
+        actor_name = user.username;
+        actor_id = Some(user.id);
+    } else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "admin session or valid deploy token required" })),
+        )
+            .into_response();
+    }
+
+    if body.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "empty binary upload" })),
+        )
+            .into_response();
+    }
+
+    match releases::store_artifact(
+        &state.releases_dir,
+        &query.os,
+        &query.arch,
+        &query.version,
+        &body,
+    )
+    .await
+    {
+        Ok(art) => {
+            db::write_audit_log(
+                &state.db,
+                actor_id,
+                &actor_name,
+                "release.upload",
+                &format!("{}/{}", art.os, art.arch),
+                Some(&peer_addr.ip().to_string()),
+                &format!("v{} sha256={}", art.version, &art.sha256[..16]),
+            )
+            .await;
+            (StatusCode::CREATED, Json(art)).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncGitHubRequest {
+    repo: Option<String>,
+    token: Option<String>,
+}
+
+async fn sync_github_releases(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<SyncGitHubRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+
+    let repo = match req
+        .repo
+        .filter(|r| !r.trim().is_empty())
+        .or_else(|| None)
+    {
+        Some(r) => {
+            let _ = db::set_setting(&state.db, "github_repo", r.trim()).await;
+            r
+        }
+        None => match db::get_setting(&state.db, "github_repo").await {
+            Some(r) if !r.trim().is_empty() => r,
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": "configure a GitHub repository (owner/repo) first" })),
+                )
+                    .into_response();
+            }
+        },
+    };
+
+    match releases::sync_from_github(&state.releases_dir, &repo, req.token.as_deref()).await {
+        Ok(manifest) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "release.sync_github",
+                &repo,
+                Some(&peer_addr.ip().to_string()),
+                &format!(
+                    "version={:?} artifacts={}",
+                    manifest.latest_version,
+                    manifest.artifacts.len()
+                ),
+            )
+            .await;
+            Json(manifest).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": format!("{err:#}") })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_server_settings(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    let auto_update_agents = db::get_bool_setting(&state.db, "auto_update_agents", false).await;
+    let github_repo = db::get_setting(&state.db, "github_repo")
+        .await
+        .unwrap_or_default();
+    let retention_days =
+        db::get_i64_setting(&state.db, "retention_days", state.retention_days_default).await;
+    let recordings_count = db::list_terminal_sessions(&state.db, None)
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let nodes_count = db::list_nodes(&state.db)
+        .await
+        .map(|v| v.len())
+        .unwrap_or(0);
+
+    Json(serde_json::json!({
+        "auto_update_agents": auto_update_agents,
+        "github_repo": github_repo,
+        "retention_days": retention_days,
+        "server_version": env!("CARGO_PKG_VERSION"),
+        "public_url": state.public_url,
+        "require_tls": state.require_tls,
+        "recordings_count": recordings_count,
+        "nodes_count": nodes_count,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct PatchServerSettingsRequest {
+    auto_update_agents: Option<bool>,
+    github_repo: Option<String>,
+    retention_days: Option<i64>,
+}
+
+async fn patch_server_settings(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<PatchServerSettingsRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    if let Some(v) = req.auto_update_agents {
+        let _ = db::set_setting(&state.db, "auto_update_agents", if v { "true" } else { "false" }).await;
+    }
+    if let Some(ref repo) = req.github_repo {
+        let _ = db::set_setting(&state.db, "github_repo", repo.trim()).await;
+    }
+    if let Some(days) = req.retention_days {
+        let clamped = days.clamp(0, 3650);
+        let _ = db::set_setting(&state.db, "retention_days", &clamped.to_string()).await;
+    }
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "settings.update",
+        "server",
+        Some(&peer_addr.ip().to_string()),
+        &format!(
+            "auto_update={:?} retention={:?}",
+            req.auto_update_agents, req.retention_days
+        ),
+    )
+    .await;
+
+    get_server_settings(user, State(state)).await
+}
+
+async fn download_sqlite_backup(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    let tmp_path = std::env::temp_dir().join(format!("parallax-backup-{}.db", Uuid::new_v4()));
+    if let Err(err) = db::vacuum_backup_to(&state.db, &tmp_path).await {
+        error!("SQLite VACUUM INTO backup failed: {err}");
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("backup failed: {err}") })),
+        )
+            .into_response();
+    }
+
+    let bytes = tokio::fs::read(&tmp_path).await;
+    let _ = tokio::fs::remove_file(&tmp_path).await;
+
+    match bytes {
+        Ok(data) => {
+            let filename = format!(
+                "parallax-backup-{}.db",
+                chrono::Utc::now().format("%Y%m%d-%H%M%S")
+            );
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "system.backup_download",
+                &filename,
+                Some(&peer_addr.ip().to_string()),
+                &format!("{} bytes", data.len()),
+            )
+            .await;
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/x-sqlite3".to_string()),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        format!("attachment; filename=\"{filename}\""),
+                    ),
+                ],
+                data,
+            )
+                .into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchProfileRequest {
+    display_name: Option<String>,
+    current_password: Option<String>,
+    new_password: Option<String>,
+}
+
+async fn patch_own_profile(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<PatchProfileRequest>,
+) -> Response {
+    let mut new_pw_hash = None;
+    if let Some(new_pw) = req.new_password.as_deref().filter(|p| !p.is_empty()) {
+        if new_pw.len() < 8 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "new password must be at least 8 characters" })),
+            )
+                .into_response();
+        }
+        let Some(cur_pw) = req.current_password.as_deref() else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "current_password is required to change password" })),
+            )
+                .into_response();
+        };
+        let Ok(Some(login_user)) = db::get_user_for_login(&state.db, &user.username).await else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        if !verify_password(cur_pw, &login_user.password_hash) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({ "error": "current password is incorrect" })),
+            )
+                .into_response();
+        }
+        match hash_password(new_pw) {
+            Ok(h) => new_pw_hash = Some(h),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        }
+    }
+
+    match db::update_user(
+        &state.db,
+        user.id,
+        req.display_name.as_deref(),
+        None,
+        None,
+        None,
+        new_pw_hash.as_deref(),
+    )
+    .await
+    {
+        Ok(true) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "profile.update",
+                &user.username,
+                Some(&peer_addr.ip().to_string()),
+                &format!("pw_changed={}", new_pw_hash.is_some()),
+            )
+            .await;
+            Json(serde_json::json!({ "status": "updated" })).into_response()
+        }
+        _ => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn get_own_sessions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let cur_hash = extract_cookie(&headers, SESSION_COOKIE_NAME).map(db::hash_token);
+    match db::list_user_sessions(&state.db, user.id, cur_hash.as_deref()).await {
+        Ok(list) => Json(list).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn revoke_other_own_sessions(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let cur_hash = extract_cookie(&headers, SESSION_COOKIE_NAME).map(db::hash_token);
+    match db::revoke_other_user_sessions(&state.db, user.id, cur_hash.as_deref()).await {
+        Ok(count) => Json(serde_json::json!({ "status": "revoked", "count": count })).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn get_own_api_keys(user: AuthUser, State(state): State<AppState>) -> Response {
+    match db::list_user_api_keys(&state.db, user.id).await {
+        Ok(keys) => Json(keys).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn post_own_api_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateApiKeyRequest>,
+) -> Response {
+    let requested = req.role.unwrap_or(user.role);
+    let effective = requested.min(user.role);
+    match db::create_api_key(&state.db, user.id, req.name.trim(), effective).await {
+        Ok((record, raw_key)) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "api_key.create_own",
+                &record.name,
+                Some(&peer_addr.ip().to_string()),
+                &format!("role={}", record.role.as_str()),
+            )
+            .await;
+            (
+                StatusCode::CREATED,
+                Json(serde_json::json!({ "key": record, "token": raw_key })),
+            )
+                .into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn remove_own_api_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(key_id): Path<Uuid>,
+) -> Response {
+    match db::delete_user_api_key(&state.db, user.id, key_id).await {
+        Ok(true) => Json(serde_json::json!({ "status": "deleted" })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 // ---------------------------------------------------------------------------

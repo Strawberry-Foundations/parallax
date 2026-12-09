@@ -14,11 +14,15 @@ import type {
   NodeSparklineSeries,
   NodeSummary,
   ProcessesAndServicesResponse,
+  ReleaseArtifact,
+  ReleaseManifest,
+  ReleasesResponse,
   Role,
   RoleDefinition,
   ScheduledJobRecord,
   ScriptRecord,
   ScriptRunRecord,
+  ServerSettings,
   SiteSummary,
   SshKeyRecord,
   SubnetScanResponse,
@@ -26,6 +30,7 @@ import type {
   TerminalSessionSummary,
   TunnelPreset,
   UserRecord,
+  UserSessionInfo,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -507,6 +512,61 @@ export const api = {
     request<ScriptRunRecord[]>(`/api/v1/ssh-keys/${keyId}/deploy`, {
       method: 'POST',
       body: JSON.stringify({ node_ids: nodeIds, action }),
+    }),
+
+  // Self-service Profile, Sessions & Personal CLI API Keys
+  updateProfile: (payload: {
+    display_name?: string;
+    current_password?: string;
+    new_password?: string;
+  }) =>
+    request<{ status: string }>('/api/v1/auth/profile', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  listOwnSessions: () => request<UserSessionInfo[]>('/api/v1/auth/sessions'),
+  revokeOtherSessions: () =>
+    request<{ status: string; revoked: number }>('/api/v1/auth/sessions', {
+      method: 'DELETE',
+    }),
+  listOwnApiKeys: () => request<ApiKeyRecord[]>('/api/v1/auth/my-api-keys'),
+  createOwnApiKey: (name: string) =>
+    request<{ key: ApiKeyRecord; token: string }>('/api/v1/auth/my-api-keys', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+  deleteOwnApiKey: (keyId: string) =>
+    request<{ status: string }>(`/api/v1/auth/my-api-keys/${keyId}`, {
+      method: 'DELETE',
+    }),
+
+  // Agent Releases, Binary Hosting & Server Settings
+  getReleases: () => request<ReleasesResponse>('/api/v1/releases'),
+  uploadRelease: (os: string, arch: string, version: string, binary: ArrayBuffer) =>
+    request<{ status: string; artifact: ReleaseArtifact; manifest: ReleaseManifest }>(
+      `/api/v1/releases/upload?os=${encodeURIComponent(os)}&arch=${encodeURIComponent(arch)}&version=${encodeURIComponent(version)}`,
+      {
+        method: 'POST',
+        body: binary,
+      }
+    ),
+  syncGithubReleases: (repo?: string) =>
+    request<{ status: string; repo: string; manifest: ReleaseManifest }>(
+      '/api/v1/releases/sync-github',
+      {
+        method: 'POST',
+        body: JSON.stringify({ repo: repo || null }),
+      }
+    ),
+  getServerSettings: () => request<ServerSettings>('/api/v1/settings'),
+  updateServerSettings: (patch: {
+    auto_update_agents?: boolean;
+    github_repo?: string;
+    retention_days?: number;
+  }) =>
+    request<ServerSettings>('/api/v1/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
     }),
 };
 

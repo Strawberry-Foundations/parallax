@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Bell,
   BellOff,
   BookOpen,
   Box,
   ChevronRight,
+  ChevronUp,
   Cog,
   Copy,
   Cpu,
@@ -15,13 +17,12 @@ import {
   FolderOpen,
   HardDrive,
   History,
+  Keyboard,
   LayoutDashboard,
   LogOut,
   MemoryStick,
   Monitor,
-  Moon,
   Network,
-  Palette,
   Plus,
   Power,
   RotateCw,
@@ -30,21 +31,17 @@ import {
   ScrollText,
   Search,
   Settings,
-  Shield,
   ShieldOff,
   Sparkles,
-  Sun,
   Tag,
   Terminal,
   Trash2,
-  Users,
+  User,
   Wrench,
   X,
 } from 'lucide-react';
 import { api, formatBytes, formatNetRate, formatUptime } from './api';
-import { AdminView } from './components/AdminView';
 import { AgentLogsView } from './components/AgentLogsView';
-import { AlertsView } from './components/AlertsView';
 import { AuthScreen } from './components/AuthScreen';
 import { CommandPalette } from './components/CommandPalette';
 import { ContainersView } from './components/ContainersView';
@@ -57,21 +54,20 @@ import { DockedDrawer, type DrawerSession } from './components/DockedDrawer';
 import { FilesView } from './components/FilesView';
 import { NetworkDevicesView } from './components/NetworkDevicesView';
 import { ProcessServiceView } from './components/ProcessServiceView';
+import { ProfileView } from './components/ProfileView';
 import { RecordingsView } from './components/RecordingsView';
 import { RingGauge } from './components/RingGauge';
 import { ScriptsView } from './components/ScriptsView';
+import { SettingsView, type SettingsTab } from './components/SettingsView';
 import { SiteEnrollModal } from './components/SiteEnrollModal';
 import { SiteSettingsView } from './components/SiteSettingsView';
 import { Sparkline } from './components/Sparkline';
 import { TerminalView } from './components/TerminalView';
 import { TunnelsView } from './components/TunnelsView';
-import { UpdatesView } from './components/UpdatesView';
-import { UsersRolesView } from './components/UsersRolesView';
 import { VncView } from './components/VncView';
 import { WorkspaceSwitcher } from './components/WorkspaceSwitcher';
 import { useI18n } from './i18n';
 import {
-  AMBIENT_OPTIONS,
   applyTheme,
   loadInitialAmbient,
   loadInitialTheme,
@@ -122,7 +118,14 @@ function urlSlugToSection(slug?: string): GlobalSection {
 }
 
 function parseInitialPath(): { siteSlug: string | null; section: GlobalSection } {
-  const m = window.location.pathname.match(/^\/sites\/([^/]+)(?:\/([^/]+))?/);
+  const path = window.location.pathname;
+  if (path === '/profile') {
+    return { siteSlug: null, section: 'profile' };
+  }
+  if (path === '/settings') {
+    return { siteSlug: null, section: 'settings' };
+  }
+  const m = path.match(/^\/sites\/([^/]+)(?:\/([^/]+))?/);
   if (m) {
     return {
       siteSlug: decodeURIComponent(m[1]),
@@ -133,10 +136,13 @@ function parseInitialPath(): { siteSlug: string | null; section: GlobalSection }
 }
 
 export default function App() {
-  const { locale, setLocale, t } = useI18n();
+  const { locale, t } = useI18n();
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [ambient, setAmbient] = useState<AmbientColor>(loadInitialAmbient);
-  const [themeMenuOpen, setThemeMenuOpen] = useState(false);
+  const [userMenuOpen, setUserMenuOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('releases');
 
   const initialPath = useMemo(() => parseInitialPath(), []);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
@@ -234,7 +240,9 @@ export default function App() {
       }
       if (e.key === 'Escape') {
         setCmdkOpen(false);
-        setThemeMenuOpen(false);
+        setUserMenuOpen(false);
+        setActivityOpen(false);
+        setShortcutsOpen(false);
         setSwitcherOpen(false);
       }
     };
@@ -270,11 +278,17 @@ export default function App() {
   }, [sites]);
 
   function pushUrl(site: SiteSummary | null, nextRoute: AppRoute) {
-    const targetPath = site
-      ? nextRoute.kind === 'global'
-        ? `/sites/${encodeURIComponent(site.slug)}/${sectionToUrlSlug(nextRoute.section)}`
-        : `/sites/${encodeURIComponent(site.slug)}/nodes/${nextRoute.nodeId}`
-      : '/';
+    let targetPath = '/';
+    if (nextRoute.kind === 'global' && nextRoute.section === 'profile') {
+      targetPath = '/profile';
+    } else if (nextRoute.kind === 'global' && nextRoute.section === 'settings') {
+      targetPath = '/settings';
+    } else if (site) {
+      targetPath =
+        nextRoute.kind === 'global'
+          ? `/sites/${encodeURIComponent(site.slug)}/${sectionToUrlSlug(nextRoute.section)}`
+          : `/sites/${encodeURIComponent(site.slug)}/nodes/${nextRoute.nodeId}`;
+    }
     if (window.location.pathname !== targetPath) {
       window.history.pushState({}, '', targetPath);
     }
@@ -474,9 +488,25 @@ export default function App() {
     pushUrl(activeSite, nextRoute);
   }
 
-  function openGlobal(section: GlobalSection) {
+  function openGlobal(section: GlobalSection, subTab?: SettingsTab) {
     if (section !== 'scripts') setBulkScriptPreselect(undefined);
-    const nextRoute: AppRoute = { kind: 'global', section };
+    let targetSection: GlobalSection = section;
+    if (section === 'users') {
+      setSettingsTab('users');
+      targetSection = 'settings';
+    } else if (section === 'security') {
+      setSettingsTab('enrollment');
+      targetSection = 'settings';
+    } else if (section === 'updates') {
+      setSettingsTab('releases');
+      targetSection = 'settings';
+    } else if (section === 'alerts') {
+      setSettingsTab('alerts');
+      targetSection = 'settings';
+    } else if (section === 'settings' && subTab) {
+      setSettingsTab(subTab);
+    }
+    const nextRoute: AppRoute = { kind: 'global', section: targetSection };
     setRoute(nextRoute);
     pushUrl(activeSite, nextRoute);
   }
@@ -573,6 +603,8 @@ export default function App() {
   );
   const loadSeries = history.map((h) => h.load_avg_1m);
 
+  const settingsAlertBadge = scopedFiringAlerts.length + outdatedAgentCount;
+
   const globalNav: {
     id: GlobalSection;
     label: string;
@@ -589,33 +621,24 @@ export default function App() {
       badgeTone: 'primary',
     },
     {
-      id: 'alerts',
-      label: t('nav.alerts'),
-      icon: Bell,
-      badge: scopedFiringAlerts.length,
-      badgeTone: 'danger',
-    },
-    {
       id: 'tunnels',
       label: t('nav.tunnels'),
       icon: Network,
       badge: scopedTunnels.length,
       badgeTone: 'primary',
     },
-    {
-      id: 'updates',
-      label: t('nav.updates'),
-      icon: DownloadCloud,
-      badge: outdatedAgentCount,
-      badgeTone: 'warn',
-    },
     { id: 'scripts', label: t('nav.scripts'), icon: Wrench },
     { id: 'replays', label: t('nav.replays'), icon: History },
     ...(activeSite
       ? [{ id: 'site-settings' as GlobalSection, label: 'Standort-Settings', icon: Settings }]
       : []),
-    { id: 'users', label: t('nav.users'), icon: Users },
-    { id: 'security', label: t('nav.security'), icon: Shield },
+    {
+      id: 'settings',
+      label: t('nav.settings'),
+      icon: Settings,
+      badge: settingsAlertBadge,
+      badgeTone: scopedFiringAlerts.length > 0 ? 'danger' : 'warn',
+    },
   ];
 
   const nodeTabs: { id: NodeTab; label: string; icon: typeof Activity }[] = [
@@ -630,7 +653,11 @@ export default function App() {
 
   const currentGlobalTitle =
     route.kind === 'global'
-      ? globalNav.find((g) => g.id === route.section)?.label ?? ''
+      ? route.section === 'profile'
+        ? t('nav.profile')
+        : route.section === 'settings'
+          ? t('nav.settings')
+          : globalNav.find((g) => g.id === route.section)?.label ?? ''
       : '';
 
   const viewKey =
@@ -847,34 +874,99 @@ export default function App() {
           )}
         </div>
 
-        {/* User Footer */}
-        <div className="p-2.5">
-          <div
-            className="px-3.5 py-2.5 rounded-[18px] flex items-center justify-between"
+        {/* User Footer with Popover Menu */}
+        <div className="p-2.5 relative">
+          {userMenuOpen && (
+            <div
+              className="absolute bottom-full left-2.5 right-2.5 mb-2 rounded-[22px] border p-2 z-40 space-y-1 m3-pop"
+              style={{
+                background: 'var(--md-surface-card)',
+                borderColor: 'var(--md-outline-variant)',
+                boxShadow: 'var(--md-elev-2)',
+              }}
+            >
+              <button
+                onClick={() => {
+                  setUserMenuOpen(false);
+                  openGlobal('profile');
+                }}
+                className="w-full px-3 py-2 rounded-[14px] text-xs font-semibold flex items-center gap-2.5 cursor-pointer transition-colors hover:bg-[var(--md-secondary-container)]"
+              >
+                <User className="w-3.5 h-3.5" style={{ color: 'var(--md-primary)' }} />
+                <span>{t('user.profile')}</span>
+              </button>
+              <button
+                onClick={() => {
+                  setUserMenuOpen(false);
+                  openGlobal('settings');
+                }}
+                className="w-full px-3 py-2 rounded-[14px] text-xs font-semibold flex items-center gap-2.5 cursor-pointer transition-colors hover:bg-[var(--md-secondary-container)]"
+              >
+                <Settings className="w-3.5 h-3.5" style={{ color: 'var(--md-primary)' }} />
+                <span>{t('user.settings')}</span>
+              </button>
+              <button
+                onClick={() => {
+                  setUserMenuOpen(false);
+                  setShortcutsOpen(true);
+                }}
+                className="w-full px-3 py-2 rounded-[14px] text-xs font-semibold flex items-center gap-2.5 cursor-pointer transition-colors hover:bg-[var(--md-secondary-container)]"
+              >
+                <Keyboard className="w-3.5 h-3.5" style={{ color: 'var(--md-primary)' }} />
+                <span>{t('user.shortcuts')}</span>
+              </button>
+              <div
+                className="my-1 border-t"
+                style={{ borderColor: 'var(--md-outline-variant)' }}
+              />
+              <button
+                onClick={async () => {
+                  setUserMenuOpen(false);
+                  await api.logout();
+                  refreshAuth();
+                }}
+                className="w-full px-3 py-2 rounded-[14px] text-xs font-semibold flex items-center gap-2.5 cursor-pointer transition-colors hover:bg-[var(--md-offline-container)]"
+                style={{ color: 'var(--md-offline)' }}
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span>{t('common.signOut')}</span>
+              </button>
+            </div>
+          )}
+
+          <button
+            onClick={() => setUserMenuOpen((o) => !o)}
+            className="w-full px-3.5 py-2.5 rounded-[18px] flex items-center justify-between gap-2 cursor-pointer transition-colors hover:brightness-95"
             style={{ background: 'var(--md-surface-container)' }}
           >
-            <div className="min-w-0">
-              <div className="text-xs font-semibold truncate">
-                {user.display_name || user.username}
-              </div>
+            <div className="flex items-center gap-2.5 min-w-0">
               <div
-                className="text-[10px] font-mono uppercase font-semibold"
-                style={{ color: 'var(--md-primary)' }}
+                className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold shrink-0"
+                style={{
+                  background: 'var(--md-primary-container)',
+                  color: 'var(--md-on-primary-container)',
+                }}
               >
-                {user.role}
+                {(user.display_name || user.username).slice(0, 2).toUpperCase()}
+              </div>
+              <div className="min-w-0 text-left">
+                <div className="text-xs font-semibold truncate">
+                  {user.display_name || user.username}
+                </div>
+                <div
+                  className="text-[10px] font-mono uppercase font-semibold"
+                  style={{ color: 'var(--md-primary)' }}
+                >
+                  {user.role}
+                </div>
               </div>
             </div>
-            <button
-              onClick={async () => {
-                await api.logout();
-                refreshAuth();
-              }}
-              className="m3-btn-tonal p-2"
-              title={t('common.signOut')}
-            >
-              <LogOut className="w-3.5 h-3.5" />
-            </button>
-          </div>
+            <ChevronUp
+              className={`w-4 h-4 opacity-60 transition-transform duration-200 ${
+                userMenuOpen ? 'rotate-180' : ''
+              }`}
+            />
+          </button>
         </div>
       </aside>
 
@@ -948,99 +1040,153 @@ export default function App() {
             )}
           </div>
 
-          {/* Right: Global Utilities (Quick Jump, Language Switcher, Ambient, Light/Dark) */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          {/* Right: Decluttered Global Utilities (Quick Jump + Live Activity / Notifications) */}
+          <div className="flex items-center gap-2 shrink-0">
             <button
               onClick={() => setCmdkOpen(true)}
-              className="m3-btn-tonal hidden md:inline-flex items-center gap-2 px-3 py-1.5 text-xs"
+              className="m3-btn-tonal inline-flex items-center gap-2 px-3 py-1.5 text-xs"
             >
               <Search className="w-3.5 h-3.5" />
-              <span>{t('common.quickJump')}</span>
+              <span className="hidden sm:inline">{t('common.quickJump')}</span>
               <kbd className="text-[10px] font-mono opacity-70">⌘K</kbd>
             </button>
 
-            {/* Language Switcher (DE / EN) */}
-            <div
-              className="inline-flex p-0.5 rounded-full"
-              style={{ background: 'var(--md-surface-container)' }}
-            >
-              {(['de', 'en'] as const).map((lang) => (
-                <button
-                  key={lang}
-                  onClick={() => setLocale(lang)}
-                  className="px-2.5 py-1 rounded-full text-[11px] font-mono font-bold uppercase cursor-pointer transition-all duration-200"
-                  style={
-                    locale === lang
-                      ? {
-                          background: 'var(--md-primary-container)',
-                          color: 'var(--md-on-primary-container)',
-                        }
-                      : { color: 'var(--md-on-surface-variant)' }
-                  }
-                >
-                  {lang}
-                </button>
-              ))}
-            </div>
-
-            {/* Ambient Seed Picker */}
+            {/* Live Activity & Notifications Popover */}
             <div className="relative">
               <button
-                onClick={() => setThemeMenuOpen((o) => !o)}
-                className="m3-btn-tonal p-2"
-                title={t('common.ambientSeed')}
+                onClick={() => setActivityOpen((o) => !o)}
+                className="m3-btn-tonal p-2 relative inline-flex items-center justify-center"
+                title={t('activity.title')}
               >
-                <Palette className="w-4 h-4" />
+                <Bell className="w-4 h-4" />
+                {scopedFiringAlerts.length + scopedTunnels.length + outdatedAgentCount > 0 && (
+                  <span
+                    className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full text-[10px] font-mono font-bold flex items-center justify-center"
+                    style={{
+                      background:
+                        scopedFiringAlerts.length > 0
+                          ? 'var(--md-offline)'
+                          : 'var(--md-primary)',
+                      color: '#ffffff',
+                    }}
+                  >
+                    {scopedFiringAlerts.length + scopedTunnels.length + outdatedAgentCount}
+                  </span>
+                )}
               </button>
-              {themeMenuOpen && (
+
+              {activityOpen && (
                 <div
-                  className="absolute right-0 mt-2 w-48 rounded-[22px] border p-2 z-40 space-y-1 m3-pop"
+                  className="absolute right-0 mt-2 w-80 rounded-[24px] border p-3 z-40 space-y-3 m3-pop"
                   style={{
                     background: 'var(--md-surface-card)',
                     borderColor: 'var(--md-outline-variant)',
                     boxShadow: 'var(--md-elev-2)',
                   }}
                 >
-                  <div
-                    className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider"
-                    style={{ color: 'var(--md-on-surface-muted)' }}
-                  >
-                    {t('common.ambientSeed')}
-                  </div>
-                  {AMBIENT_OPTIONS.map((opt) => (
+                  <div className="flex items-center justify-between px-1">
+                    <span className="text-xs font-bold">{t('activity.title')}</span>
                     <button
-                      key={opt.id}
-                      onClick={() => {
-                        setAmbient(opt.id);
-                        setThemeMenuOpen(false);
-                      }}
-                      className="w-full px-3 py-2 rounded-full text-xs font-medium flex items-center justify-between cursor-pointer transition-colors hover:bg-[var(--md-secondary-container)]"
+                      onClick={() => setActivityOpen(false)}
+                      className="opacity-60 hover:opacity-100 cursor-pointer"
                     >
-                      <span className="flex items-center gap-2.5">
-                        <span
-                          className="w-3.5 h-3.5 rounded-full"
-                          style={{ backgroundColor: opt.swatch }}
-                        />
-                        {opt.label}
-                      </span>
-                      {ambient === opt.id && (
-                        <span className="text-xs font-bold" style={{ color: 'var(--md-primary)' }}>
-                          ●
-                        </span>
-                      )}
+                      <X className="w-3.5 h-3.5" />
                     </button>
-                  ))}
+                  </div>
+
+                  {scopedFiringAlerts.length === 0 &&
+                  scopedTunnels.length === 0 &&
+                  outdatedAgentCount === 0 ? (
+                    <div
+                      className="px-3 py-5 text-center text-xs rounded-2xl"
+                      style={{
+                        background: 'var(--md-surface-container)',
+                        color: 'var(--md-on-surface-muted)',
+                      }}
+                    >
+                      {t('activity.empty')}
+                    </div>
+                  ) : (
+                    <div className="space-y-2 max-h-80 overflow-y-auto">
+                      {scopedFiringAlerts.map((a) => (
+                        <button
+                          key={`${a.rule_id}-${a.node_id}`}
+                          onClick={() => {
+                            setActivityOpen(false);
+                            openNode(a.node_id, 'overview');
+                          }}
+                          className="w-full text-left p-2.5 rounded-2xl flex items-start gap-2.5 cursor-pointer"
+                          style={{ background: 'var(--md-offline-container)' }}
+                        >
+                          <AlertTriangle
+                            className="w-4 h-4 shrink-0 mt-0.5"
+                            style={{ color: 'var(--md-offline)' }}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold truncate">{a.rule_name}</div>
+                            <div className="text-[11px] opacity-80 truncate">
+                              {a.hostname}: {a.message}
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+
+                      {scopedTunnels.map((tun) => (
+                        <button
+                          key={tun.id}
+                          onClick={() => {
+                            setActivityOpen(false);
+                            openGlobal('tunnels');
+                          }}
+                          className="w-full text-left p-2.5 rounded-2xl flex items-start gap-2.5 cursor-pointer"
+                          style={{ background: 'var(--md-surface-container)' }}
+                        >
+                          <Network
+                            className="w-4 h-4 shrink-0 mt-0.5"
+                            style={{ color: 'var(--md-primary)' }}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold truncate">
+                              Tunnel · {tun.hostname}
+                            </div>
+                            <div className="text-[11px] font-mono opacity-75 truncate">
+                              {tun.target_host}:{tun.target_port} ({tun.username})
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+
+                      {outdatedAgentCount > 0 && (
+                        <button
+                          onClick={() => {
+                            setActivityOpen(false);
+                            openGlobal('settings', 'releases');
+                          }}
+                          className="w-full text-left p-2.5 rounded-2xl flex items-start gap-2.5 cursor-pointer"
+                          style={{ background: 'var(--md-warn-container)' }}
+                        >
+                          <DownloadCloud
+                            className="w-4 h-4 shrink-0 mt-0.5"
+                            style={{ color: 'var(--md-warn)' }}
+                          />
+                          <div className="min-w-0">
+                            <div className="text-xs font-bold">
+                              {outdatedAgentCount}{' '}
+                              {locale === 'de' ? 'veraltete Agenten' : 'outdated agent(s)'}
+                            </div>
+                            <div className="text-[11px] opacity-80">
+                              {locale === 'de'
+                                ? 'In Einstellungen → Releases aktualisieren'
+                                : 'Update in Settings → Releases'}
+                            </div>
+                          </div>
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
             </div>
-
-            <button
-              onClick={() => setTheme((cur) => (cur === 'dark' ? 'light' : 'dark'))}
-              className="m3-btn-tonal p-2"
-              title={theme === 'dark' ? t('common.lightMode') : t('common.darkMode')}
-            >
-              {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
           </div>
         </header>
 
@@ -1084,16 +1230,6 @@ export default function App() {
             />
           )}
 
-          {route.kind === 'global' && route.section === 'alerts' && (
-            <AlertsView
-              userRole={user.role}
-              firingAlerts={scopedFiringAlerts}
-              activeSite={activeSite}
-              onOpenNode={(id) => openNode(id, 'overview')}
-              onToast={showToast}
-            />
-          )}
-
           {route.kind === 'global' && route.section === 'tunnels' && (
             <TunnelsView
               tunnels={scopedTunnels}
@@ -1101,15 +1237,6 @@ export default function App() {
               userRole={user.role}
               publicUrl={publicUrl}
               onRefresh={refreshNodesAndMeta}
-              onToast={showToast}
-            />
-          )}
-
-          {route.kind === 'global' && route.section === 'updates' && (
-            <UpdatesView
-              nodes={scopedNodes}
-              serverVersion={serverVersion}
-              userRole={user.role}
               onToast={showToast}
             />
           )}
@@ -1145,21 +1272,30 @@ export default function App() {
             />
           )}
 
-          {route.kind === 'global' && route.section === 'users' && (
-            <UsersRolesView
-              currentUserId={user.id}
-              userRole={user.role}
+          {route.kind === 'global' && route.section === 'profile' && (
+            <ProfileView
+              user={user}
+              publicUrl={publicUrl}
+              theme={theme}
+              ambient={ambient}
+              onChangeTheme={setTheme}
+              onChangeAmbient={setAmbient}
+              onAuthRefresh={refreshAuth}
               onToast={showToast}
             />
           )}
 
-          {route.kind === 'global' && route.section === 'security' && (
-            <AdminView
+          {route.kind === 'global' && route.section === 'settings' && (
+            <SettingsView
+              initialTab={settingsTab}
+              currentUserId={user.id}
               userRole={user.role}
-              totpEnabled={Boolean(user.totp_enabled)}
-              publicUrl={auth.public_url || location.origin}
-              nodes={nodes}
-              onAuthRefresh={refreshAuth}
+              serverVersion={serverVersion}
+              publicUrl={publicUrl}
+              nodes={scopedNodes}
+              firingAlerts={scopedFiringAlerts}
+              activeSite={activeSite}
+              onOpenNode={(id) => openNode(id, 'overview')}
               onToast={showToast}
             />
           )}
@@ -2003,6 +2139,64 @@ export default function App() {
           onClose={() => setEnrollModalOpen(false)}
           onToast={showToast}
         />
+      )}
+
+      {shortcutsOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ background: 'rgba(0,0,0,0.45)', backdropFilter: 'blur(4px)' }}
+          onClick={() => setShortcutsOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-[28px] border p-5 space-y-4 m3-pop"
+            style={{
+              background: 'var(--md-surface-card)',
+              borderColor: 'var(--md-outline-variant)',
+              boxShadow: 'var(--md-elev-2)',
+            }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Keyboard className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+                <h3 className="text-base font-bold">{t('user.shortcuts')}</h3>
+              </div>
+              <button
+                onClick={() => setShortcutsOpen(false)}
+                className="m3-btn-tonal p-1.5"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2 text-xs">
+              {[
+                {
+                  keys: '⌘K / Ctrl+K',
+                  desc: locale === 'de' ? 'Schnellsuche & Command Palette' : 'Quick Jump & Command Palette',
+                },
+                {
+                  keys: '⌘J / Ctrl+J',
+                  desc: locale === 'de' ? 'Standort / Workspace wechseln' : 'Switch Site / Workspace',
+                },
+                {
+                  keys: 'Esc',
+                  desc: locale === 'de' ? 'Offene Menüs & Dialoge schließen' : 'Close open menus & dialogs',
+                },
+              ].map((row) => (
+                <div
+                  key={row.keys}
+                  className="px-3.5 py-2.5 rounded-2xl flex items-center justify-between"
+                  style={{ background: 'var(--md-surface-container)' }}
+                >
+                  <span>{row.desc}</span>
+                  <kbd className="font-mono font-bold text-[11px] px-2 py-0.5 rounded-lg opacity-80">
+                    {row.keys}
+                  </kbd>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
 
       {toast && (

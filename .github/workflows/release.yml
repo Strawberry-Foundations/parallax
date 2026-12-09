@@ -102,3 +102,27 @@ jobs:
         with:
           files: dist-release/*
           generate_release_notes: true
+      - name: Push agent binaries to Parallax Server (optional)
+        if: ${{ secrets.PARALLAX_SERVER_URL != '' && secrets.PARALLAX_DEPLOY_TOKEN != '' }}
+        env:
+          PARALLAX_SERVER_URL: ${{ secrets.PARALLAX_SERVER_URL }}
+          PARALLAX_DEPLOY_TOKEN: ${{ secrets.PARALLAX_DEPLOY_TOKEN }}
+          RELEASE_VERSION: ${{ github.ref_name }}
+        run: |
+          VER="${RELEASE_VERSION#v}"
+          upload_bin() {
+            local os="$1"
+            local arch="$2"
+            local file="$3"
+            if [ -f "$file" ]; then
+              echo "Uploading ${file} -> ${os}/${arch} v${VER}"
+              curl -fsSL -X POST \
+                -H "Authorization: Bearer ${PARALLAX_DEPLOY_TOKEN}" \
+                --data-binary "@${file}" \
+                "${PARALLAX_SERVER_URL%/}/api/v1/releases/upload?os=${os}&arch=${arch}&version=${VER}"
+              echo ""
+            fi
+          }
+          upload_bin linux x86_64 dist-release/parallax-agent-x86_64-unknown-linux-musl
+          upload_bin linux aarch64 dist-release/parallax-agent-aarch64-unknown-linux-musl
+          upload_bin windows x86_64 dist-release/parallax-agent-x86_64-pc-windows-gnu.exe

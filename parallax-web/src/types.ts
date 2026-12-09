@@ -378,3 +378,43 @@ export interface SshKeyRecord {
   fingerprint: string;
   created_at: string;
 }
+
+export interface ReleaseArtifact {
+  os: string;
+  arch: string;
+  version: string;
+  filename: string;
+  sha256: string;
+  size_bytes: number;
+  uploaded_at: string;
+  source: string;
+}
+
+export interface ReleaseManifest {
+  latest_version: string;
+  updated_at: string;
+  artifacts: Record<string, ReleaseArtifact>;
+}
+
+export interface ReleasesResponse {
+  server_version: string;
+  auto_update_agents: boolean;
+  github_repo: string;
+  manifest: ReleaseManifest;
+}
+
+export interface ServerSettings {
+  auto_update_agents: boolean;
+  github_repo: string;
+  retention_days: number;
+  server_version: string;
+  public_url: string;
+}
+
+export interface UserSessionInfo {
+  token_prefix: string;
+  created_at: string;
+  expires_at: string;
+  ip_address: string | null;
+  current: boolean;
+}
