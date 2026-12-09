@@ -97,6 +97,83 @@ pub enum ControlMessage {
         request_id: Uuid,
         lines: Vec<String>,
     },
+    /// Request top processes and systemd services from the agent.
+    FetchProcessesAndServices {
+        request_id: Uuid,
+        limit: Option<usize>,
+    },
+    /// Response with running processes and systemd units.
+    ProcessesAndServices {
+        request_id: Uuid,
+        processes: Vec<ProcessInfo>,
+        services: Vec<SystemdUnitInfo>,
+        systemd_available: bool,
+    },
+    /// Terminate a process by PID.
+    KillProcess {
+        request_id: Uuid,
+        pid: u32,
+        force: bool,
+    },
+    /// Execute a systemd unit action (start, stop, restart, reload).
+    ServiceAction {
+        request_id: Uuid,
+        unit: String,
+        action: String,
+    },
+    /// Execute a host power action (reboot, shutdown).
+    PowerAction {
+        request_id: Uuid,
+        action: String,
+    },
+    /// Generic action acknowledgement from the agent.
+    ActionResult {
+        request_id: Uuid,
+        success: bool,
+        message: String,
+    },
+}
+
+/// Snapshot of a single OS process.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_percent: f32,
+    pub memory_bytes: u64,
+    pub status: String,
+    pub cmd: String,
+}
+
+/// Snapshot of a systemd service unit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemdUnitInfo {
+    pub name: String,
+    pub load_state: String,
+    pub active_state: String,
+    pub sub_state: String,
+    pub description: String,
+}
+
+/// Saved port-forwarding favorite attached to a node.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TunnelPreset {
+    pub id: String,
+    pub name: String,
+    pub local_port: u16,
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
+/// Logical Site / Group for organizing nodes (e.g. "Serverschrank", "Mobile Geräte").
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeGroup {
+    pub id: Uuid,
+    pub name: String,
+    pub description: String,
+    pub icon: String,
+    pub color: String,
+    pub created_at: String,
 }
 
 /// System metrics collected periodically by `parallax-agent`.
@@ -112,6 +189,10 @@ pub struct TelemetryPayload {
     pub load_avg_5m: f64,
     pub load_avg_15m: f64,
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub net_rx_bytes_per_sec: u64,
+    #[serde(default)]
+    pub net_tx_bytes_per_sec: u64,
 }
 
 /// Parameters for opening a TCP port-forwarding stream on an agent.
@@ -185,6 +266,16 @@ pub struct NodeSummary {
     pub status: String,
     pub last_seen: Option<String>,
     pub maintenance_until: Option<String>,
+    #[serde(default)]
+    pub agent_version: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<Uuid>,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub tunnel_presets: Vec<TunnelPreset>,
+    #[serde(default)]
+    pub mac_address: Option<String>,
     pub telemetry: Option<TelemetryPayload>,
 }
 

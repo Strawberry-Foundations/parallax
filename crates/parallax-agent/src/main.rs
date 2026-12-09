@@ -2,6 +2,7 @@ mod files;
 mod log_buffer;
 mod pty;
 mod scripts;
+mod system;
 mod telemetry;
 mod tunnel;
 mod updater;
@@ -287,6 +288,38 @@ async fn run_session(
                     Ok(Some(ControlMessage::FetchAgentLogs { request_id, limit })) => {
                         let lines = log_buffer.snapshot(limit.unwrap_or(200));
                         let _ = ctrl_tx.send(ControlMessage::AgentLogs { request_id, lines }).await;
+                    }
+                    Ok(Some(ControlMessage::FetchProcessesAndServices { request_id, limit })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let resp = system::fetch_processes_and_services(
+                                request_id,
+                                limit.unwrap_or(80),
+                            )
+                            .await;
+                            let _ = tx.send(resp).await;
+                        });
+                    }
+                    Ok(Some(ControlMessage::KillProcess { request_id, pid, force })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let resp = system::kill_process(request_id, pid, force).await;
+                            let _ = tx.send(resp).await;
+                        });
+                    }
+                    Ok(Some(ControlMessage::ServiceAction { request_id, unit, action })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let resp = system::handle_service_action(request_id, unit, action).await;
+                            let _ = tx.send(resp).await;
+                        });
+                    }
+                    Ok(Some(ControlMessage::PowerAction { request_id, action })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let resp = system::handle_power_action(request_id, action).await;
+                            let _ = tx.send(resp).await;
+                        });
                     }
                     Ok(Some(other)) => {
                         debug!(?other, "received control message from server");

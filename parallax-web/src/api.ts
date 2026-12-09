@@ -1,11 +1,16 @@
 import type {
+  ActiveTunnelInfo,
   AlertRuleRecord,
   ApiKeyRecord,
   AuditLogRecord,
   AuthStatus,
   EnrollmentTokenRecord,
   FileEntry,
+  FiringAlert,
+  NodeGroup,
+  NodeSparklineSeries,
   NodeSummary,
+  ProcessesAndServicesResponse,
   Role,
   RoleDefinition,
   ScriptRecord,
@@ -13,6 +18,7 @@ import type {
   SshKeyRecord,
   TelemetryPayload,
   TerminalSessionSummary,
+  TunnelPreset,
   UserRecord,
 } from './types';
 
@@ -78,14 +84,78 @@ export const api = {
     }),
 
   listNodes: () => request<NodeSummary[]>('/api/v1/nodes'),
+  allNodesHistory: () => request<Record<string, NodeSparklineSeries>>('/api/v1/nodes/history'),
   nodeHistory: (nodeId: string) => request<TelemetryPayload[]>(`/api/v1/nodes/${nodeId}/history`),
   updateNodeTags: (nodeId: string, tags: string[]) =>
     request<{ status: string }>(`/api/v1/nodes/${nodeId}`, {
       method: 'PATCH',
       body: JSON.stringify({ tags }),
     }),
+  updateNode: (
+    nodeId: string,
+    patch: {
+      tags?: string[];
+      group_id?: string | null;
+      notes?: string;
+      tunnel_presets?: TunnelPreset[];
+      mac_address?: string | null;
+    }
+  ) =>
+    request<{ status: string }>(`/api/v1/nodes/${nodeId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
   deleteNode: (nodeId: string) =>
     request<{ status: string }>(`/api/v1/nodes/${nodeId}`, { method: 'DELETE' }),
+
+  // Groups / Sites
+  listGroups: () => request<NodeGroup[]>('/api/v1/groups'),
+  createGroup: (payload: { name: string; description?: string; icon?: string; color?: string }) =>
+    request<NodeGroup>('/api/v1/groups', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateGroup: (
+    groupId: string,
+    patch: { name?: string; description?: string; icon?: string; color?: string }
+  ) =>
+    request<{ status: string }>(`/api/v1/groups/${groupId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteGroup: (groupId: string) =>
+    request<{ status: string }>(`/api/v1/groups/${groupId}`, { method: 'DELETE' }),
+
+  // Active Tunnels
+  listActiveTunnels: () => request<ActiveTunnelInfo[]>('/api/v1/tunnels'),
+  closeActiveTunnel: (tunnelId: string) =>
+    request<{ status: string }>(`/api/v1/tunnels/${tunnelId}`, { method: 'DELETE' }),
+
+  // Firing Alerts
+  listFiringAlerts: () => request<FiringAlert[]>('/api/v1/alerts/firing'),
+
+  // Processes, Services & Power
+  fetchNodeProcesses: (nodeId: string, limit = 80) =>
+    request<ProcessesAndServicesResponse>(`/api/v1/nodes/${nodeId}/processes?limit=${limit}`),
+  killNodeProcess: (nodeId: string, pid: number, force = false) =>
+    request<{ success: boolean; message: string }>(`/api/v1/nodes/${nodeId}/processes/${pid}/kill`, {
+      method: 'POST',
+      body: JSON.stringify({ force }),
+    }),
+  nodeServiceAction: (
+    nodeId: string,
+    unit: string,
+    action: 'start' | 'stop' | 'restart' | 'reload'
+  ) =>
+    request<{ success: boolean; message: string }>(`/api/v1/nodes/${nodeId}/services/action`, {
+      method: 'POST',
+      body: JSON.stringify({ unit, action }),
+    }),
+  nodePowerAction: (nodeId: string, action: 'reboot' | 'shutdown') =>
+    request<{ success: boolean; message: string }>(`/api/v1/nodes/${nodeId}/power`, {
+      method: 'POST',
+      body: JSON.stringify({ action }),
+    }),
 
   listRecordings: () => request<TerminalSessionSummary[]>('/api/v1/recordings'),
   pinRecording: (sessionId: string, pinned: boolean) =>
@@ -278,4 +348,13 @@ export function formatUptime(secs: number): string {
   if (days > 0) return `${days}d ${hours}h ${mins}m`;
   if (hours > 0) return `${hours}h ${mins}m`;
   return `${mins}m`;
+}
+
+export function formatNetRate(bytesPerSec: number): string {
+  if (!bytesPerSec || bytesPerSec < 1024) return `${Math.round(bytesPerSec || 0)} B/s`;
+  const kb = bytesPerSec / 1024;
+  if (kb < 1024) return `${kb.toFixed(kb < 10 ? 1 : 0)} KB/s`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB/s`;
+  return `${(mb / 1024).toFixed(2)} GB/s`;
 }

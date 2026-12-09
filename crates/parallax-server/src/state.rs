@@ -2,7 +2,10 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use parallax_core::{ControlMessage, TelemetryPayload, YamuxHandle};
+use parallax_core::{
+    ControlMessage, ProcessInfo, SystemdUnitInfo, TelemetryPayload, YamuxHandle,
+};
+use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot, watch, RwLock};
 use uuid::Uuid;
@@ -18,11 +21,55 @@ pub struct ScriptRunOutcome {
     pub exit_code: i32,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ProcessesAndServicesOutcome {
+    pub processes: Vec<ProcessInfo>,
+    pub services: Vec<SystemdUnitInfo>,
+    pub systemd_available: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActionOutcome {
+    pub success: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ActiveTunnelInfo {
+    pub id: Uuid,
+    pub node_id: Uuid,
+    pub hostname: String,
+    pub target_host: String,
+    pub target_port: u16,
+    pub username: String,
+    pub started_at: String,
+    pub client_ip: String,
+}
+
+#[derive(Clone)]
+pub struct ActiveTunnelEntry {
+    pub info: ActiveTunnelInfo,
+    pub close_tx: watch::Sender<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FiringAlert {
+    pub rule_id: Uuid,
+    pub rule_name: String,
+    pub metric: String,
+    pub threshold: f64,
+    pub node_id: Uuid,
+    pub hostname: String,
+    pub message: String,
+    pub fired_at: String,
+}
+
 #[allow(dead_code)]
 #[derive(Clone)]
 pub struct ConnectedAgent {
     pub node_id: Uuid,
     pub hostname: String,
+    pub agent_version: Option<String>,
     pub yamux: YamuxHandle,
     pub control_tx: mpsc::Sender<ControlMessage>,
     pub disconnect_tx: watch::Sender<bool>,
@@ -48,8 +95,13 @@ pub struct AppState {
     pub require_tls: bool,
     pub rate_limiter: RateLimiter,
     pub agents: Arc<RwLock<HashMap<Uuid, ConnectedAgent>>>,
+    pub active_tunnels: Arc<RwLock<HashMap<Uuid, ActiveTunnelEntry>>>,
+    pub firing_alerts: Arc<RwLock<Vec<FiringAlert>>>,
     pub pending_scripts: Arc<RwLock<HashMap<Uuid, oneshot::Sender<ScriptRunOutcome>>>>,
     pub pending_logs: Arc<RwLock<HashMap<Uuid, oneshot::Sender<Vec<String>>>>>,
+    pub pending_sysinfo:
+        Arc<RwLock<HashMap<Uuid, oneshot::Sender<ProcessesAndServicesOutcome>>>>,
+    pub pending_actions: Arc<RwLock<HashMap<Uuid, oneshot::Sender<ActionOutcome>>>>,
 }
 
 impl AppState {
@@ -66,8 +118,12 @@ impl AppState {
             require_tls,
             rate_limiter: RateLimiter::new(),
             agents: Arc::new(RwLock::new(HashMap::new())),
+            active_tunnels: Arc::new(RwLock::new(HashMap::new())),
+            firing_alerts: Arc::new(RwLock::new(Vec::new())),
             pending_scripts: Arc::new(RwLock::new(HashMap::new())),
             pending_logs: Arc::new(RwLock::new(HashMap::new())),
+            pending_sysinfo: Arc::new(RwLock::new(HashMap::new())),
+            pending_actions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 

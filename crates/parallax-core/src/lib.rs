@@ -12,8 +12,9 @@ pub use framing::{
 };
 pub use protocol::{
     ControlMessage, EnrollRequest, EnrollResponse, FileEntry, FileRequest, FileResponse,
-    NodeSummary, PtyResize, ScriptRecord, ScriptRunRecord, StreamKind, StreamOpenAck,
-    StreamOpenHeader, TelemetryPayload, TerminalSessionSummary, TunnelRequest,
+    NodeGroup, NodeSummary, ProcessInfo, PtyResize, ScriptRecord, ScriptRunRecord, StreamKind,
+    StreamOpenAck, StreamOpenHeader, SystemdUnitInfo, TelemetryPayload, TerminalSessionSummary,
+    TunnelPreset, TunnelRequest,
 };
 pub use ws_adapter::{WsByteStream, WsFrame};
 pub use yamux_driver::{YamuxHandle, YamuxSession};

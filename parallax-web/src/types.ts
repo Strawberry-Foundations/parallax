@@ -15,6 +15,7 @@ export interface AuthStatus {
   authenticated: boolean;
   user: AuthUser | null;
   public_url: string;
+  server_version?: string;
 }
 
 export interface TelemetryPayload {
@@ -28,6 +29,25 @@ export interface TelemetryPayload {
   load_avg_5m: number;
   load_avg_15m: number;
   uptime_secs: number;
+  net_rx_bytes_per_sec?: number;
+  net_tx_bytes_per_sec?: number;
+}
+
+export interface TunnelPreset {
+  id: string;
+  name: string;
+  local_port: number;
+  remote_host: string;
+  remote_port: number;
+}
+
+export interface NodeGroup {
+  id: string;
+  name: string;
+  description: string;
+  icon: string;
+  color: string;
+  created_at: string;
 }
 
 export interface NodeSummary {
@@ -40,7 +60,64 @@ export interface NodeSummary {
   status: 'online' | 'offline' | string;
   last_seen: string | null;
   maintenance_until: string | null;
+  agent_version?: string | null;
+  group_id?: string | null;
+  notes?: string;
+  tunnel_presets?: TunnelPreset[];
+  mac_address?: string | null;
   telemetry: TelemetryPayload | null;
+}
+
+export interface NodeSparklineSeries {
+  cpu: number[];
+  ram: number[];
+  net_rx: number[];
+  net_tx: number[];
+}
+
+export interface ActiveTunnelInfo {
+  id: string;
+  node_id: string;
+  hostname: string;
+  target_host: string;
+  target_port: number;
+  username: string;
+  started_at: string;
+  client_ip: string;
+}
+
+export interface FiringAlert {
+  rule_id: string;
+  rule_name: string;
+  metric: string;
+  threshold: number;
+  node_id: string;
+  hostname: string;
+  message: string;
+  fired_at: string;
+}
+
+export interface ProcessInfo {
+  pid: number;
+  name: string;
+  cpu_percent: number;
+  memory_bytes: number;
+  status: string;
+  cmd: string;
+}
+
+export interface SystemdUnitInfo {
+  name: string;
+  load_state: string;
+  active_state: string;
+  sub_state: string;
+  description: string;
+}
+
+export interface ProcessesAndServicesResponse {
+  processes: ProcessInfo[];
+  services: SystemdUnitInfo[];
+  systemd_available: boolean;
 }
 
 export interface TerminalSessionSummary {

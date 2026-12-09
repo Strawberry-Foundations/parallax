@@ -6,7 +6,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::db::{self, AlertRuleRecord};
-use crate::state::AppState;
+use crate::state::{AppState, FiringAlert};
 
 const COOLDOWN: Duration = Duration::from_secs(300);
 
@@ -62,6 +62,7 @@ pub fn spawn_alert_evaluator(state: AppState) {
                 }
             };
             if rules.is_empty() {
+                state.firing_alerts.write().await.clear();
                 continue;
             }
 
@@ -71,6 +72,8 @@ pub fn spawn_alert_evaluator(state: AppState) {
             };
             let agents = state.agents.read().await.clone();
             let now = Instant::now();
+            let now_rfc3339 = Utc::now().to_rfc3339();
+            let mut currently_firing: Vec<FiringAlert> = Vec::new();
 
             for rule in rules.into_iter().filter(|r| r.enabled) {
                 for node in &nodes {
@@ -159,6 +162,16 @@ pub fn spawn_alert_evaluator(state: AppState) {
                     };
 
                     if let Some(msg) = triggered_msg {
+                        currently_firing.push(FiringAlert {
+                            rule_id: rule.id,
+                            rule_name: rule.name.clone(),
+                            metric: rule.metric.clone(),
+                            threshold: rule.threshold,
+                            node_id: node.id,
+                            hostname: node.hostname.clone(),
+                            message: msg.clone(),
+                            fired_at: now_rfc3339.clone(),
+                        });
                         let key = (rule.id, node.id);
                         if let Some(&prev) = last_fired.get(&key) {
                             if now.duration_since(prev) < COOLDOWN {
@@ -178,6 +191,8 @@ pub fn spawn_alert_evaluator(state: AppState) {
                     }
                 }
             }
+
+            *state.firing_alerts.write().await = currently_firing;
         }
     });
 }

@@ -3,8 +3,8 @@ use std::str::FromStr;
 use anyhow::Context;
 use chrono::{DateTime, Duration, Utc};
 use parallax_core::{
-    EnrollRequest, EnrollResponse, NodeSummary, ScriptRecord, ScriptRunRecord,
-    TerminalSessionSummary,
+    EnrollRequest, EnrollResponse, NodeGroup, NodeSummary, ScriptRecord, ScriptRunRecord,
+    TerminalSessionSummary, TunnelPreset,
 };
 use rand::RngCore;
 use serde::Serialize;
@@ -315,6 +315,37 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     )
     .execute(pool)
     .await?;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS node_groups (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL UNIQUE,
+            description TEXT NOT NULL DEFAULT '',
+            icon TEXT NOT NULL DEFAULT 'server',
+            color TEXT NOT NULL DEFAULT 'primary',
+            created_at TEXT NOT NULL
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN agent_version TEXT")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN group_id TEXT")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN notes TEXT NOT NULL DEFAULT ''")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN tunnel_presets TEXT NOT NULL DEFAULT '[]'")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN mac_address TEXT")
+        .execute(pool)
+        .await;
 
     Ok(())
 }
@@ -1201,14 +1232,16 @@ pub async fn update_node_metadata(
     hostname: &str,
     os_info: &str,
     arch: &str,
+    agent_version: &str,
 ) -> anyhow::Result<()> {
     let now = Utc::now().to_rfc3339();
     sqlx::query(
-        "UPDATE nodes SET hostname = ?1, os_info = ?2, arch = ?3, last_seen = ?4 WHERE id = ?5",
+        "UPDATE nodes SET hostname = ?1, os_info = ?2, arch = ?3, agent_version = ?4, last_seen = ?5 WHERE id = ?6",
     )
     .bind(hostname)
     .bind(os_info)
     .bind(arch)
+    .bind(agent_version)
     .bind(now)
     .bind(node_id.to_string())
     .execute(pool)
@@ -1216,18 +1249,62 @@ pub async fn update_node_metadata(
     Ok(())
 }
 
-pub async fn update_node_tags(
+pub async fn update_node_fields(
     pool: &SqlitePool,
     node_id: Uuid,
-    tags: &[String],
+    tags: Option<&[String]>,
+    group_id: Option<Option<Uuid>>,
+    notes: Option<&str>,
+    tunnel_presets: Option<&[TunnelPreset]>,
+    mac_address: Option<Option<&str>>,
 ) -> anyhow::Result<bool> {
-    let tags_json = serde_json::to_string(tags)?;
-    let res = sqlx::query("UPDATE nodes SET tags = ?1 WHERE id = ?2")
-        .bind(tags_json)
+    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM nodes WHERE id = ?1")
         .bind(node_id.to_string())
-        .execute(pool)
+        .fetch_optional(pool)
         .await?;
-    Ok(res.rows_affected() > 0)
+    if exists.is_none() {
+        return Ok(false);
+    }
+
+    if let Some(t) = tags {
+        let tags_json = serde_json::to_string(t)?;
+        sqlx::query("UPDATE nodes SET tags = ?1 WHERE id = ?2")
+            .bind(tags_json)
+            .bind(node_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(gid) = group_id {
+        sqlx::query("UPDATE nodes SET group_id = ?1 WHERE id = ?2")
+            .bind(gid.map(|u| u.to_string()))
+            .bind(node_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(n) = notes {
+        sqlx::query("UPDATE nodes SET notes = ?1 WHERE id = ?2")
+            .bind(n)
+            .bind(node_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(presets) = tunnel_presets {
+        let presets_json = serde_json::to_string(presets)?;
+        sqlx::query("UPDATE nodes SET tunnel_presets = ?1 WHERE id = ?2")
+            .bind(presets_json)
+            .bind(node_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(mac) = mac_address {
+        sqlx::query("UPDATE nodes SET mac_address = ?1 WHERE id = ?2")
+            .bind(mac)
+            .bind(node_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+
+    Ok(true)
 }
 
 pub async fn delete_node(pool: &SqlitePool, node_id: Uuid) -> anyhow::Result<bool> {
@@ -1264,7 +1341,8 @@ pub async fn set_node_maintenance(
 pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
     let rows = sqlx::query(
         r#"
-        SELECT id, hostname, os_info, arch, ip_address, tags, status, last_seen, maintenance_until
+        SELECT id, hostname, os_info, arch, ip_address, tags, status, last_seen, maintenance_until,
+               agent_version, group_id, notes, tunnel_presets, mac_address
         FROM nodes
         ORDER BY hostname ASC
         "#,
@@ -1277,6 +1355,14 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
         let id_str: String = row.try_get("id")?;
         let tags_json: String = row.try_get("tags")?;
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+        let group_id_str: Option<String> = row.try_get("group_id").ok().flatten();
+        let group_id = group_id_str.and_then(|s| Uuid::parse_str(&s).ok());
+        let presets_json: String = row
+            .try_get::<String, _>("tunnel_presets")
+            .unwrap_or_else(|_| "[]".to_string());
+        let tunnel_presets: Vec<TunnelPreset> =
+            serde_json::from_str(&presets_json).unwrap_or_default();
+
         nodes.push(NodeSummary {
             id: Uuid::parse_str(&id_str)?,
             hostname: row.try_get("hostname")?,
@@ -1287,6 +1373,11 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
             status: row.try_get("status")?,
             last_seen: row.try_get("last_seen")?,
             maintenance_until: row.try_get("maintenance_until")?,
+            agent_version: row.try_get("agent_version").ok().flatten(),
+            group_id,
+            notes: row.try_get::<String, _>("notes").unwrap_or_default(),
+            tunnel_presets,
+            mac_address: row.try_get("mac_address").ok().flatten(),
             telemetry: None,
         });
     }
@@ -1723,6 +1814,131 @@ pub async fn get_ssh_key(pool: &SqlitePool, key_id: Uuid) -> anyhow::Result<Opti
 pub async fn delete_ssh_key(pool: &SqlitePool, key_id: Uuid) -> anyhow::Result<bool> {
     let res = sqlx::query("DELETE FROM ssh_keys WHERE id = ?1")
         .bind(key_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Node Groups / Sites
+// ---------------------------------------------------------------------------
+
+pub async fn list_groups(pool: &SqlitePool) -> anyhow::Result<Vec<NodeGroup>> {
+    let rows = sqlx::query(
+        "SELECT id, name, description, icon, color, created_at FROM node_groups ORDER BY name ASC",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut groups = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id_str: String = row.try_get("id")?;
+        groups.push(NodeGroup {
+            id: Uuid::parse_str(&id_str)?,
+            name: row.try_get("name")?,
+            description: row.try_get("description")?,
+            icon: row.try_get("icon")?,
+            color: row.try_get("color")?,
+            created_at: row.try_get("created_at")?,
+        });
+    }
+    Ok(groups)
+}
+
+pub async fn create_group(
+    pool: &SqlitePool,
+    name: &str,
+    description: &str,
+    icon: &str,
+    color: &str,
+) -> anyhow::Result<NodeGroup> {
+    let id = Uuid::new_v4();
+    let now = Utc::now().to_rfc3339();
+    let clean_name = name.trim();
+    let clean_desc = description.trim();
+    let clean_icon = if icon.trim().is_empty() { "server" } else { icon.trim() };
+    let clean_color = if color.trim().is_empty() { "primary" } else { color.trim() };
+
+    sqlx::query(
+        r#"
+        INSERT INTO node_groups (id, name, description, icon, color, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "#,
+    )
+    .bind(id.to_string())
+    .bind(clean_name)
+    .bind(clean_desc)
+    .bind(clean_icon)
+    .bind(clean_color)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    Ok(NodeGroup {
+        id,
+        name: clean_name.to_string(),
+        description: clean_desc.to_string(),
+        icon: clean_icon.to_string(),
+        color: clean_color.to_string(),
+        created_at: now,
+    })
+}
+
+pub async fn update_group(
+    pool: &SqlitePool,
+    group_id: Uuid,
+    name: Option<&str>,
+    description: Option<&str>,
+    icon: Option<&str>,
+    color: Option<&str>,
+) -> anyhow::Result<bool> {
+    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM node_groups WHERE id = ?1")
+        .bind(group_id.to_string())
+        .fetch_optional(pool)
+        .await?;
+    if exists.is_none() {
+        return Ok(false);
+    }
+
+    if let Some(n) = name {
+        sqlx::query("UPDATE node_groups SET name = ?1 WHERE id = ?2")
+            .bind(n.trim())
+            .bind(group_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(d) = description {
+        sqlx::query("UPDATE node_groups SET description = ?1 WHERE id = ?2")
+            .bind(d.trim())
+            .bind(group_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(i) = icon {
+        sqlx::query("UPDATE node_groups SET icon = ?1 WHERE id = ?2")
+            .bind(i.trim())
+            .bind(group_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(c) = color {
+        sqlx::query("UPDATE node_groups SET color = ?1 WHERE id = ?2")
+            .bind(c.trim())
+            .bind(group_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+
+    Ok(true)
+}
+
+pub async fn delete_group(pool: &SqlitePool, group_id: Uuid) -> anyhow::Result<bool> {
+    let _ = sqlx::query("UPDATE nodes SET group_id = NULL WHERE group_id = ?1")
+        .bind(group_id.to_string())
+        .execute(pool)
+        .await;
+    let res = sqlx::query("DELETE FROM node_groups WHERE id = ?1")
+        .bind(group_id.to_string())
         .execute(pool)
         .await?;
     Ok(res.rows_affected() > 0)

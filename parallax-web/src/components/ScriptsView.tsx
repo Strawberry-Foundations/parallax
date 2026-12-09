@@ -7,13 +7,19 @@ import type { NodeSummary, Role, ScriptRecord, ScriptRunRecord } from '../types'
 interface ScriptsViewProps {
   nodes: NodeSummary[];
   userRole: Role;
+  initialSelectedIds?: string[];
   onToast: (msg: string) => void;
 }
 
-export function ScriptsView({ nodes, userRole, onToast }: ScriptsViewProps) {
+export function ScriptsView({
+  nodes,
+  userRole,
+  initialSelectedIds,
+  onToast,
+}: ScriptsViewProps) {
   const { t } = useI18n();
   const onlineNodes = nodes.filter((n) => n.status === 'online');
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [selectedIds, setSelectedIds] = useState<string[]>(initialSelectedIds ?? []);
   const [command, setCommand] = useState('uname -a && uptime');
   const [running, setRunning] = useState(false);
   const [latestRuns, setLatestRuns] = useState<ScriptRunRecord[]>([]);
@@ -35,6 +41,12 @@ export function ScriptsView({ nodes, userRole, onToast }: ScriptsViewProps) {
   useEffect(() => {
     loadAll();
   }, []);
+
+  useEffect(() => {
+    if (initialSelectedIds && initialSelectedIds.length > 0) {
+      setSelectedIds(initialSelectedIds);
+    }
+  }, [initialSelectedIds]);
 
   useEffect(() => {
     if (selectedIds.length === 0 && onlineNodes.length > 0) {

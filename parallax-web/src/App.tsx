@@ -1,10 +1,15 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  Bell,
   BellOff,
+  BookOpen,
   ChevronRight,
+  Cog,
   Copy,
   Cpu,
+  DownloadCloud,
+  FolderKanban,
   FolderOpen,
   HardDrive,
   History,
@@ -17,6 +22,8 @@ import {
   Palette,
   Plus,
   Power,
+  RotateCw,
+  Save,
   ScrollText,
   Search,
   Shield,
@@ -28,19 +35,29 @@ import {
   Trash2,
   Users,
   Wrench,
+  X,
 } from 'lucide-react';
-import { api, formatBytes, formatUptime } from './api';
+import { api, formatBytes, formatNetRate, formatUptime } from './api';
 import { AdminView } from './components/AdminView';
 import { AgentLogsView } from './components/AgentLogsView';
+import { AlertsView } from './components/AlertsView';
 import { AuthScreen } from './components/AuthScreen';
 import { CommandPalette } from './components/CommandPalette';
-import { DashboardView } from './components/DashboardView';
+import {
+  DashboardView,
+  type DashboardGlobalSection,
+  type DashboardNodeTab,
+} from './components/DashboardView';
 import { FilesView } from './components/FilesView';
+import { GroupsModal } from './components/GroupsModal';
+import { ProcessServiceView } from './components/ProcessServiceView';
 import { RecordingsView } from './components/RecordingsView';
 import { RingGauge } from './components/RingGauge';
 import { ScriptsView } from './components/ScriptsView';
 import { Sparkline } from './components/Sparkline';
 import { TerminalView } from './components/TerminalView';
+import { TunnelsView } from './components/TunnelsView';
+import { UpdatesView } from './components/UpdatesView';
 import { UsersRolesView } from './components/UsersRolesView';
 import { VncView } from './components/VncView';
 import { useI18n } from './i18n';
@@ -52,10 +69,19 @@ import {
   type AmbientColor,
   type ThemeMode,
 } from './theme';
-import type { AuthStatus, NodeSummary, TelemetryPayload } from './types';
+import type {
+  ActiveTunnelInfo,
+  AuthStatus,
+  FiringAlert,
+  NodeGroup,
+  NodeSparklineSeries,
+  NodeSummary,
+  TelemetryPayload,
+  TunnelPreset,
+} from './types';
 
-type GlobalSection = 'dashboard' | 'scripts' | 'replays' | 'users' | 'security';
-type NodeTab = 'overview' | 'terminal' | 'files' | 'vnc' | 'logs';
+type GlobalSection = DashboardGlobalSection;
+type NodeTab = DashboardNodeTab;
 
 type AppRoute =
   | { kind: 'global'; section: GlobalSection }
@@ -70,6 +96,13 @@ export default function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
   const [route, setRoute] = useState<AppRoute>({ kind: 'global', section: 'dashboard' });
   const [nodes, setNodes] = useState<NodeSummary[]>([]);
+  const [groups, setGroups] = useState<NodeGroup[]>([]);
+  const [selectedGroupId, setSelectedGroupId] = useState<string>('all');
+  const [groupsModalOpen, setGroupsModalOpen] = useState(false);
+  const [nodeHistories, setNodeHistories] = useState<Record<string, NodeSparklineSeries>>({});
+  const [activeTunnels, setActiveTunnels] = useState<ActiveTunnelInfo[]>([]);
+  const [firingAlerts, setFiringAlerts] = useState<FiringAlert[]>([]);
+  const [bulkScriptPreselect, setBulkScriptPreselect] = useState<string[] | undefined>(undefined);
   const [history, setHistory] = useState<TelemetryPayload[]>([]);
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'online' | 'offline'>('all');
@@ -77,7 +110,9 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [customLocalPort, setCustomLocalPort] = useState('9000');
   const [customRemotePort, setCustomRemotePort] = useState('9000');
+  const [presetNameDraft, setPresetNameDraft] = useState('');
   const [tagDraft, setTagDraft] = useState('');
+  const [notesDraft, setNotesDraft] = useState('');
   const [wolMac, setWolMac] = useState('');
 
   useEffect(() => {
@@ -117,21 +152,51 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  async function refreshNodesAndMeta() {
+    try {
+      const [list, hist, grps, tuns, firing] = await Promise.all([
+        api.listNodes(),
+        api.allNodesHistory(),
+        api.listGroups(),
+        api.listActiveTunnels(),
+        api.listFiringAlerts(),
+      ]);
+      setNodes(list);
+      setNodeHistories(hist);
+      setGroups(grps);
+      setActiveTunnels(tuns);
+      setFiringAlerts(firing);
+    } catch {
+      // ignore transient polling error
+    }
+  }
+
   useEffect(() => {
     if (!auth?.authenticated) return;
     let active = true;
 
-    async function pollNodes() {
+    async function pollAll() {
       try {
-        const list = await api.listNodes();
-        if (active) setNodes(list);
+        const [list, hist, tuns, firing] = await Promise.all([
+          api.listNodes(),
+          api.allNodesHistory(),
+          api.listActiveTunnels(),
+          api.listFiringAlerts(),
+        ]);
+        if (active) {
+          setNodes(list);
+          setNodeHistories(hist);
+          setActiveTunnels(tuns);
+          setFiringAlerts(firing);
+        }
       } catch {
         // ignore transient polling error
       }
     }
 
-    pollNodes();
-    const id = window.setInterval(pollNodes, 2000);
+    api.listGroups().then((g) => active && setGroups(g)).catch(() => {});
+    pollAll();
+    const id = window.setInterval(pollAll, 2500);
     return () => {
       active = false;
       window.clearInterval(id);
@@ -171,11 +236,17 @@ export default function App() {
 
   useEffect(() => {
     setTagDraft(activeNode?.tags.join(', ') ?? '');
+    setNotesDraft(activeNode?.notes ?? '');
+    setWolMac(activeNode?.mac_address ?? '');
   }, [activeNode?.id]);
 
   const filteredNodes = useMemo(() => {
     const q = search.toLowerCase();
     return nodes.filter((n) => {
+      if (selectedGroupId === 'ungrouped' && n.group_id) return false;
+      if (selectedGroupId !== 'all' && selectedGroupId !== 'ungrouped' && n.group_id !== selectedGroupId) {
+        return false;
+      }
       if (statusFilter !== 'all' && n.status !== statusFilter) return false;
       if (!q) return true;
       return (
@@ -184,7 +255,7 @@ export default function App() {
         n.tags.some((tag) => tag.toLowerCase().includes(q))
       );
     });
-  }, [nodes, search, statusFilter]);
+  }, [nodes, search, statusFilter, selectedGroupId]);
 
   if (!auth) {
     return (
@@ -211,21 +282,68 @@ export default function App() {
   }
 
   const user = auth.user;
+  const serverVersion = auth.server_version || '0.1.0';
+  const publicUrl = auth.public_url || location.origin;
   const onlineCount = nodes.filter((n) => n.status === 'online').length;
+  const outdatedAgentCount = nodes.filter(
+    (n) => n.status === 'online' && n.agent_version && n.agent_version !== serverVersion
+  ).length;
 
   function openNode(nodeId: string, tab: NodeTab = 'overview') {
     setRoute({ kind: 'node', nodeId, tab });
   }
 
   function openGlobal(section: GlobalSection) {
+    if (section !== 'scripts') setBulkScriptPreselect(undefined);
     setRoute({ kind: 'global', section });
   }
 
-  function copyTunnel(localPort: number | string, remotePort: number | string) {
+  function copyTunnel(localPort: number | string, remotePort: number | string, remoteHost = '127.0.0.1') {
     if (!activeNode) return;
-    const cmd = `parallax --server ${auth?.public_url || location.origin} tunnel ${activeNode.hostname} ${localPort}:127.0.0.1:${remotePort}`;
+    const cmd = `parallax --server ${publicUrl} tunnel ${activeNode.hostname} ${localPort}:${remoteHost}:${remotePort}`;
     navigator.clipboard?.writeText(cmd);
     showToast(`${t('common.copied')}: ${cmd}`);
+  }
+
+  async function saveTunnelPresets(nextPresets: TunnelPreset[]) {
+    if (!activeNode) return;
+    try {
+      await api.updateNode(activeNode.id, { tunnel_presets: nextPresets });
+      showToast('Tunnel-Presets gespeichert.');
+      refreshNodesAndMeta();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Fehler beim Speichern');
+    }
+  }
+
+  async function addTunnelPreset() {
+    if (!activeNode) return;
+    const l = Number(customLocalPort);
+    const r = Number(customRemotePort);
+    if (!l || !r || l < 1 || l > 65535 || r < 1 || r > 65535) {
+      return showToast('Bitte gültige Ports (1–65535) angeben.');
+    }
+    const preset: TunnelPreset = {
+      id: `${Date.now()}`,
+      name: presetNameDraft.trim() || `Port ${r}`,
+      local_port: l,
+      remote_host: '127.0.0.1',
+      remote_port: r,
+    };
+    const next = [...(activeNode.tunnel_presets ?? []), preset];
+    setPresetNameDraft('');
+    await saveTunnelPresets(next);
+  }
+
+  async function saveNotes() {
+    if (!activeNode) return;
+    try {
+      await api.updateNode(activeNode.id, { notes: notesDraft });
+      showToast('Notizen / Runbook gespeichert.');
+      refreshNodesAndMeta();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Fehler beim Speichern der Notizen');
+    }
   }
 
   async function saveTags() {
@@ -235,10 +353,22 @@ export default function App() {
       .map((s) => s.trim())
       .filter(Boolean);
     try {
-      await api.updateNodeTags(activeNode.id, tags);
+      await api.updateNode(activeNode.id, { tags });
       showToast(t('node.tagsUpdated'));
+      refreshNodesAndMeta();
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to update tags');
+    }
+  }
+
+  async function handleNodePower(node: NodeSummary, action: 'reboot' | 'shutdown') {
+    const label = action === 'reboot' ? 'neu starten (Reboot)' : 'herunterfahren (Shutdown)';
+    if (!confirm(`Gerät „${node.hostname}“ wirklich ${label}?`)) return;
+    try {
+      const res = await api.nodePowerAction(node.id, action);
+      showToast(res.message);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Power-Aktion fehlgeschlagen');
     }
   }
 
@@ -260,8 +390,35 @@ export default function App() {
   );
   const loadSeries = history.map((h) => h.load_avg_1m);
 
-  const globalNav: { id: GlobalSection; label: string; icon: typeof LayoutDashboard }[] = [
+  const globalNav: {
+    id: GlobalSection;
+    label: string;
+    icon: typeof LayoutDashboard;
+    badge?: number;
+    badgeTone?: 'danger' | 'warn' | 'primary';
+  }[] = [
     { id: 'dashboard', label: t('nav.dashboard'), icon: LayoutDashboard },
+    {
+      id: 'alerts',
+      label: t('nav.alerts'),
+      icon: Bell,
+      badge: firingAlerts.length,
+      badgeTone: 'danger',
+    },
+    {
+      id: 'tunnels',
+      label: t('nav.tunnels'),
+      icon: Network,
+      badge: activeTunnels.length,
+      badgeTone: 'primary',
+    },
+    {
+      id: 'updates',
+      label: t('nav.updates'),
+      icon: DownloadCloud,
+      badge: outdatedAgentCount,
+      badgeTone: 'warn',
+    },
     { id: 'scripts', label: t('nav.scripts'), icon: Wrench },
     { id: 'replays', label: t('nav.replays'), icon: History },
     { id: 'users', label: t('nav.users'), icon: Users },
@@ -271,6 +428,7 @@ export default function App() {
   const nodeTabs: { id: NodeTab; label: string; icon: typeof Activity }[] = [
     { id: 'overview', label: t('nav.nodeOverview'), icon: Activity },
     { id: 'terminal', label: t('nav.nodeTerminal'), icon: Terminal },
+    { id: 'processes', label: t('nav.nodeProcesses'), icon: Cog },
     { id: 'files', label: t('nav.nodeFiles'), icon: FolderOpen },
     { id: 'vnc', label: 'Desktop (VNC)', icon: Monitor },
     { id: 'logs', label: 'Logs', icon: ScrollText },
@@ -335,11 +493,17 @@ export default function App() {
           {globalNav.map((item) => {
             const Icon = item.icon;
             const active = route.kind === 'global' && route.section === item.id;
+            const badgeStyle =
+              item.badgeTone === 'danger'
+                ? { background: 'var(--md-offline)', color: '#ffffff' }
+                : item.badgeTone === 'warn'
+                  ? { background: 'var(--md-warn-container)', color: 'var(--md-warn)' }
+                  : { background: 'var(--md-primary)', color: 'var(--md-on-primary)' };
             return (
               <button
                 key={item.id}
                 onClick={() => openGlobal(item.id)}
-                className="w-full px-3.5 py-2 rounded-[18px] inline-flex items-center gap-2.5 text-xs font-semibold cursor-pointer transition-all duration-200"
+                className="w-full px-3.5 py-2 rounded-[18px] inline-flex items-center justify-between gap-2 text-xs font-semibold cursor-pointer transition-all duration-200"
                 style={
                   active
                     ? {
@@ -351,8 +515,18 @@ export default function App() {
                       }
                 }
               >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span className="truncate">{item.label}</span>
+                <span className="inline-flex items-center gap-2.5 min-w-0">
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {item.badge !== undefined && item.badge > 0 && (
+                  <span
+                    className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-full leading-none shrink-0"
+                    style={badgeStyle}
+                  >
+                    {item.badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -688,13 +862,60 @@ export default function App() {
             <DashboardView
               user={user}
               nodes={nodes}
+              groups={groups}
+              selectedGroupId={selectedGroupId}
+              onSelectGroup={setSelectedGroupId}
+              onOpenGroupsModal={() => setGroupsModalOpen(true)}
+              nodeHistories={nodeHistories}
+              serverVersion={serverVersion}
+              publicUrl={publicUrl}
               onOpenNode={openNode}
               onNavigateGlobal={openGlobal}
+              onBulkRunScripts={(ids) => {
+                setBulkScriptPreselect(ids);
+                setRoute({ kind: 'global', section: 'scripts' });
+              }}
+              onRefreshNodes={refreshNodesAndMeta}
+              onToast={showToast}
+            />
+          )}
+
+          {route.kind === 'global' && route.section === 'alerts' && (
+            <AlertsView
+              userRole={user.role}
+              firingAlerts={firingAlerts}
+              onOpenNode={(id) => openNode(id, 'overview')}
+              onToast={showToast}
+            />
+          )}
+
+          {route.kind === 'global' && route.section === 'tunnels' && (
+            <TunnelsView
+              tunnels={activeTunnels}
+              nodes={nodes}
+              userRole={user.role}
+              publicUrl={publicUrl}
+              onRefresh={refreshNodesAndMeta}
+              onToast={showToast}
+            />
+          )}
+
+          {route.kind === 'global' && route.section === 'updates' && (
+            <UpdatesView
+              nodes={nodes}
+              serverVersion={serverVersion}
+              userRole={user.role}
+              onToast={showToast}
             />
           )}
 
           {route.kind === 'global' && route.section === 'scripts' && (
-            <ScriptsView nodes={nodes} userRole={user.role} onToast={showToast} />
+            <ScriptsView
+              nodes={nodes}
+              userRole={user.role}
+              initialSelectedIds={bulkScriptPreselect}
+              onToast={showToast}
+            />
           )}
 
           {route.kind === 'global' && route.section === 'replays' && (
@@ -804,6 +1025,15 @@ export default function App() {
                   </button>
                   {user.role === 'admin' && (
                     <>
+                      {activeNode.status === 'online' && (
+                        <button
+                          onClick={() => handleNodePower(activeNode, 'reboot')}
+                          className="m3-btn-tonal p-2.5"
+                          title="Reboot"
+                        >
+                          <RotateCw className="w-4 h-4" />
+                        </button>
+                      )}
                       <button
                         onClick={async () => {
                           if (!confirm(`Revoke node token for '${activeNode.hostname}' and disconnect immediately?`)) return;
@@ -998,121 +1228,278 @@ export default function App() {
                     style={{ color: 'var(--md-on-surface-muted)' }}
                   >
                     {activeNode.telemetry
-                      ? `5m ${activeNode.telemetry.load_avg_5m.toFixed(2)} · up ${formatUptime(activeNode.telemetry.uptime_secs)}`
+                      ? `5m ${activeNode.telemetry.load_avg_5m.toFixed(2)} · up ${formatUptime(activeNode.telemetry.uptime_secs)} · ↓${formatNetRate(activeNode.telemetry.net_rx_bytes_per_sec ?? 0)} ↑${formatNetRate(activeNode.telemetry.net_tx_bytes_per_sec ?? 0)}`
                       : t('common.offline')}
                   </div>
                   <Sparkline values={loadSeries} max={8} />
                 </div>
               </div>
 
-              {/* Quick Tunnels & Tags */}
+              {/* Saved Tunnel Presets, Group/Tags & Runbook Notes */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                <div className="lg:col-span-2 m3-card p-5 space-y-3.5">
-                  <div className="flex items-center gap-2 text-sm font-bold tracking-tight">
-                    <Network className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
-                    {t('node.tunnelsTitle')}
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    {[
-                      { label: 'SSH :2222 → :22', l: 2222, r: 22 },
-                      { label: 'HTTP :8081 → :80', l: 8081, r: 80 },
-                      { label: 'PostgreSQL :5432 → :5432', l: 5432, r: 5432 },
-                      { label: 'RDP :13389 → :3389', l: 13389, r: 3389 },
-                    ].map((p) => (
-                      <button
-                        key={p.label}
-                        onClick={() => copyTunnel(p.l, p.r)}
-                        className="m3-btn-tonal px-3.5 py-2 text-xs font-mono inline-flex items-center gap-1.5"
+                <div className="lg:col-span-2 space-y-4">
+                  {/* Ephemeral Tunnels + Saved Presets per Node */}
+                  <div className="m3-card p-5 space-y-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-sm font-bold tracking-tight">
+                        <Network className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+                        {t('node.tunnelsTitle')} & Presets
+                      </div>
+                    </div>
+
+                    {/* Saved Favorites for this Node */}
+                    {(activeNode.tunnel_presets?.length ?? 0) > 0 && (
+                      <div className="flex flex-wrap gap-2">
+                        {activeNode.tunnel_presets!.map((preset) => (
+                          <div
+                            key={preset.id}
+                            className="inline-flex items-center rounded-full pl-3 pr-1.5 py-1.5 text-xs font-mono gap-1.5"
+                            style={{
+                              background: 'var(--md-primary-container)',
+                              color: 'var(--md-on-primary-container)',
+                            }}
+                          >
+                            <button
+                              onClick={() =>
+                                copyTunnel(preset.local_port, preset.remote_port, preset.remote_host)
+                              }
+                              className="inline-flex items-center gap-1.5 cursor-pointer font-semibold"
+                              title="CLI-Tunnel-Befehl kopieren"
+                            >
+                              <Copy className="w-3 h-3 opacity-80" />
+                              {preset.name} :{preset.local_port}→:{preset.remote_port}
+                            </button>
+                            {user.role !== 'viewer' && (
+                              <button
+                                onClick={() =>
+                                  saveTunnelPresets(
+                                    (activeNode.tunnel_presets ?? []).filter(
+                                      (p) => p.id !== preset.id
+                                    )
+                                  )
+                                }
+                                className="p-0.5 rounded-full hover:bg-black/10 cursor-pointer"
+                                title="Preset entfernen"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Built-in Quick Snippets */}
+                    <div className="flex flex-wrap gap-2">
+                      {[
+                        { label: 'SSH :2222 → :22', l: 2222, r: 22 },
+                        { label: 'Portainer :9000 → :9000', l: 9000, r: 9000 },
+                        { label: 'Home Assistant :8123 → :8123', l: 8123, r: 8123 },
+                        { label: 'PostgreSQL :5432 → :5432', l: 5432, r: 5432 },
+                      ].map((p) => (
+                        <button
+                          key={p.label}
+                          onClick={() => copyTunnel(p.l, p.r)}
+                          className="m3-btn-tonal px-3 py-1.5 text-xs font-mono inline-flex items-center gap-1.5"
+                        >
+                          <Copy className="w-3 h-3 opacity-70" />
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* Add Custom Preset or Copy */}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <input
+                        value={presetNameDraft}
+                        onChange={(e) => setPresetNameDraft(e.target.value)}
+                        placeholder="Preset-Name (z. B. Portainer)"
+                        className="m3-input w-44 px-3 py-1.5 text-xs"
+                      />
+                      <input
+                        value={customLocalPort}
+                        onChange={(e) => setCustomLocalPort(e.target.value)}
+                        placeholder="Local"
+                        className="m3-input w-20 px-3 py-1.5 text-xs font-mono"
+                      />
+                      <span
+                        className="text-xs font-mono"
+                        style={{ color: 'var(--md-on-surface-muted)' }}
                       >
-                        <Copy className="w-3.5 h-3.5 opacity-70" />
-                        {p.label}
+                        →
+                      </span>
+                      <input
+                        value={customRemotePort}
+                        onChange={(e) => setCustomRemotePort(e.target.value)}
+                        placeholder="Remote"
+                        className="m3-input w-20 px-3 py-1.5 text-xs font-mono"
+                      />
+                      {user.role !== 'viewer' && (
+                        <button
+                          onClick={addTunnelPreset}
+                          className="m3-btn-filled px-3.5 py-1.5 text-xs inline-flex items-center gap-1"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          Als Preset speichern
+                        </button>
+                      )}
+                      <button
+                        onClick={() => copyTunnel(customLocalPort, customRemotePort)}
+                        className="m3-btn-outlined px-3 py-1.5 text-xs"
+                      >
+                        {t('node.copyCliCmd')}
                       </button>
-                    ))}
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <input
-                      value={customLocalPort}
-                      onChange={(e) => setCustomLocalPort(e.target.value)}
-                      placeholder="Local"
-                      className="m3-input w-24 px-3 py-1.5 text-xs font-mono"
+
+                  {/* Interactive Runbook / Notes per Node */}
+                  <div className="m3-card p-5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 text-sm font-bold tracking-tight">
+                        <BookOpen className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+                        Notizen & Runbook
+                      </div>
+                      {user.role !== 'viewer' && (
+                        <button
+                          onClick={saveNotes}
+                          className="m3-btn-filled px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5"
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                          {t('common.save')}
+                        </button>
+                      )}
+                    </div>
+                    <textarea
+                      value={notesDraft}
+                      onChange={(e) => setNotesDraft(e.target.value)}
+                      disabled={user.role === 'viewer'}
+                      rows={5}
+                      placeholder="Hardware-Specs, verbaute SSDs, statische IP-Reservierungen, Wartungsnotizen (Markdown)…"
+                      className="m3-input w-full px-3.5 py-2.5 text-xs font-mono leading-relaxed resize-y disabled:opacity-60"
                     />
-                    <span
-                      className="text-xs font-mono"
-                      style={{ color: 'var(--md-on-surface-muted)' }}
-                    >
-                      →
-                    </span>
-                    <input
-                      value={customRemotePort}
-                      onChange={(e) => setCustomRemotePort(e.target.value)}
-                      placeholder="Remote"
-                      className="m3-input w-24 px-3 py-1.5 text-xs font-mono"
-                    />
-                    <button
-                      onClick={() => copyTunnel(customLocalPort, customRemotePort)}
-                      className="m3-btn-outlined px-3.5 py-1.5 text-xs"
-                    >
-                      {t('node.copyCliCmd')}
-                    </button>
                   </div>
                 </div>
 
-                <div className="m3-card p-5 space-y-3.5">
-                  <div className="flex items-center gap-2 text-sm font-bold tracking-tight">
-                    <Tag className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
-                    {t('node.tagsTitle')}
+                {/* Right Column: Group/Site, Tags, WoL */}
+                <div className="m3-card p-5 space-y-4 h-fit">
+                  {/* Site / Group Assignment */}
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div className="flex items-center gap-2 text-sm font-bold tracking-tight">
+                        <FolderKanban className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+                        Gruppe / Standort
+                      </div>
+                      {user.role === 'admin' && (
+                        <button
+                          onClick={() => setGroupsModalOpen(true)}
+                          className="text-[11px] font-semibold cursor-pointer hover:underline"
+                          style={{ color: 'var(--md-primary)' }}
+                        >
+                          Verwalten
+                        </button>
+                      )}
+                    </div>
+                    <select
+                      value={activeNode.group_id ?? ''}
+                      disabled={user.role !== 'admin'}
+                      onChange={async (e) => {
+                        const gid = e.target.value || null;
+                        await api.updateNode(activeNode.id, { group_id: gid });
+                        showToast('Gruppe aktualisiert.');
+                        refreshNodesAndMeta();
+                      }}
+                      className="m3-input w-full px-3.5 py-2 text-xs disabled:opacity-60"
+                    >
+                      <option value="">Ohne Gruppe</option>
+                      {groups.map((g) => (
+                        <option key={g.id} value={g.id}>
+                          {g.name}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                  <input
-                    value={tagDraft}
-                    onChange={(e) => setTagDraft(e.target.value)}
-                    disabled={user.role !== 'admin'}
-                    placeholder="production, eu-central"
-                    className="m3-input w-full px-3.5 py-2 text-xs font-mono disabled:opacity-60"
-                  />
-                  {user.role === 'admin' && (
+
+                  {/* Tags */}
+                  <div
+                    className="pt-3 border-t space-y-2.5"
+                    style={{ borderColor: 'var(--md-outline-variant)' }}
+                  >
+                    <div className="flex items-center gap-2 text-sm font-bold tracking-tight">
+                      <Tag className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+                      {t('node.tagsTitle')}
+                    </div>
+                    <input
+                      value={tagDraft}
+                      onChange={(e) => setTagDraft(e.target.value)}
+                      disabled={user.role !== 'admin'}
+                      placeholder="production, eu-central"
+                      className="m3-input w-full px-3.5 py-2 text-xs font-mono disabled:opacity-60"
+                    />
+                    {user.role === 'admin' && (
                       <button onClick={saveTags} className="m3-btn-filled px-4 py-2 text-xs">
                         {t('node.saveTags')}
                       </button>
                     )}
+                  </div>
 
-                    <div
-                      className="pt-3 mt-2 border-t space-y-2"
-                      style={{ borderColor: 'var(--md-outline-variant)' }}
-                    >
-                      <div className="flex items-center gap-2 text-xs font-bold">
-                        <Power className="w-3.5 h-3.5" style={{ color: 'var(--md-primary)' }} />
-                        Wake-on-LAN Relay
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <input
-                          value={wolMac}
-                          onChange={(e) => setWolMac(e.target.value)}
-                          placeholder="AA:BB:CC:DD:EE:FF"
-                          className="m3-input flex-1 px-3 py-1.5 text-xs font-mono"
-                        />
-                        <button
-                          disabled={activeNode.status !== 'online' || !wolMac.trim() || user.role === 'viewer'}
-                          onClick={async () => {
-                            try {
-                              await api.wakeOnLan(activeNode.id, wolMac.trim());
-                              showToast(`Sent WoL magic packet via ${activeNode.hostname}`);
-                            } catch (err) {
-                              showToast(err instanceof Error ? err.message : 'WoL failed');
-                            }
-                          }}
-                          className="m3-btn-tonal px-3 py-1.5 text-xs"
-                        >
-                          Wake
-                        </button>
-                      </div>
+                  {/* Wake-on-LAN & MAC Address */}
+                  <div
+                    className="pt-3 border-t space-y-2"
+                    style={{ borderColor: 'var(--md-outline-variant)' }}
+                  >
+                    <div className="flex items-center gap-2 text-xs font-bold">
+                      <Power className="w-3.5 h-3.5" style={{ color: 'var(--md-primary)' }} />
+                      Wake-on-LAN & MAC-Adresse
                     </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        value={wolMac}
+                        onChange={(e) => setWolMac(e.target.value)}
+                        placeholder="AA:BB:CC:DD:EE:FF"
+                        className="m3-input flex-1 px-3 py-1.5 text-xs font-mono"
+                      />
+                      {user.role !== 'viewer' && (
+                        <button
+                          onClick={async () => {
+                            await api.updateNode(activeNode.id, {
+                              mac_address: wolMac.trim() || null,
+                            });
+                            showToast('MAC-Adresse gespeichert.');
+                            refreshNodesAndMeta();
+                          }}
+                          className="m3-btn-outlined px-2.5 py-1.5 text-xs"
+                          title="MAC speichern"
+                        >
+                          <Save className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        disabled={activeNode.status !== 'online' || !wolMac.trim() || user.role === 'viewer'}
+                        onClick={async () => {
+                          try {
+                            await api.wakeOnLan(activeNode.id, wolMac.trim());
+                            showToast(`Sent WoL magic packet via ${activeNode.hostname}`);
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : 'WoL failed');
+                          }
+                        }}
+                        className="m3-btn-tonal px-3 py-1.5 text-xs"
+                      >
+                        Wake
+                      </button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
           )}
 
           {route.kind === 'node' && route.tab === 'terminal' && (
-            <TerminalView node={activeNode} theme={theme} />
+            <TerminalView node={activeNode} theme={theme} history={history} />
+          )}
+
+          {route.kind === 'node' && route.tab === 'processes' && (
+            <ProcessServiceView node={activeNode} userRole={user.role} onToast={showToast} />
           )}
 
           {route.kind === 'node' && route.tab === 'files' && (
@@ -1133,8 +1520,26 @@ export default function App() {
         open={cmdkOpen}
         onClose={() => setCmdkOpen(false)}
         nodes={nodes}
-        onSelectNode={(id) => openNode(id, 'overview')}
+        groups={groups}
+        userRole={user.role}
+        onSelectNode={(id, tab) => openNode(id, tab ?? 'overview')}
         onSwitchGlobal={(s) => openGlobal(s)}
+        onSelectGroup={(gid) => setSelectedGroupId(gid)}
+        onCopyTunnel={(n) => {
+          const preset = n.tunnel_presets?.[0];
+          const cmd = `parallax --server ${publicUrl} tunnel ${n.hostname} ${preset?.local_port ?? 9000}:${preset?.remote_host ?? '127.0.0.1'}:${preset?.remote_port ?? 9000}`;
+          navigator.clipboard?.writeText(cmd);
+          showToast(`${t('common.copied')}: ${cmd}`);
+        }}
+        onRebootNode={(n) => handleNodePower(n, 'reboot')}
+      />
+
+      <GroupsModal
+        open={groupsModalOpen}
+        onClose={() => setGroupsModalOpen(false)}
+        groups={groups}
+        onChanged={refreshNodesAndMeta}
+        onToast={showToast}
       />
 
       {toast && (

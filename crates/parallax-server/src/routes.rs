@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -10,12 +10,14 @@ use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
+use chrono::Utc;
 use futures_util::{AsyncReadExt, SinkExt, StreamExt};
 use parallax_core::{
     read_control_message, read_json_frame, read_pty_output_frame, write_control_message,
     write_json_frame, write_pty_frame, ControlMessage, EnrollRequest, FileRequest, FileResponse,
     PtyFrame, PtyOutputFrame, PtyResize, ScriptRunRecord, StreamOpenAck, StreamOpenHeader,
-    TunnelRequest, WsByteStream, YamuxSession, MAX_CONTROL_FRAME_BYTES, MAX_FILE_FRAME_BYTES,
+    TunnelPreset, TunnelRequest, WsByteStream, YamuxSession, MAX_CONTROL_FRAME_BYTES,
+    MAX_FILE_FRAME_BYTES,
 };
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -34,7 +36,10 @@ use crate::auth::{
 };
 use crate::db::{self, EnrollError};
 use crate::recorder::{read_decompressed_cast, AsciicastRecorder};
-use crate::state::{AppState, ConnectedAgent, ScriptRunOutcome};
+use crate::state::{
+    ActionOutcome, ActiveTunnelEntry, ActiveTunnelInfo, AppState, ConnectedAgent,
+    ProcessesAndServicesOutcome, ScriptRunOutcome,
+};
 
 #[derive(Embed)]
 #[folder = "../../parallax-web/dist"]
@@ -58,6 +63,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/auth/2fa/disable", post(totp_disable))
         // Protected admin/operator/viewer API
         .route("/api/v1/nodes", get(get_nodes))
+        .route("/api/v1/nodes/history", get(get_all_nodes_history))
         .route(
             "/api/v1/nodes/{node_id}",
             patch(patch_node).delete(delete_node),
@@ -67,8 +73,26 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/nodes/{node_id}/maintenance", post(set_maintenance))
         .route("/api/v1/nodes/{node_id}/logs", get(get_node_logs))
         .route("/api/v1/nodes/{node_id}/history", get(get_node_history))
+        .route("/api/v1/nodes/{node_id}/processes", get(get_node_processes))
+        .route(
+            "/api/v1/nodes/{node_id}/processes/{pid}/kill",
+            post(kill_node_process),
+        )
+        .route(
+            "/api/v1/nodes/{node_id}/services/action",
+            post(node_service_action),
+        )
+        .route("/api/v1/nodes/{node_id}/power", post(node_power_action))
+        .route("/api/v1/groups", get(get_groups).post(post_group))
+        .route(
+            "/api/v1/groups/{group_id}",
+            patch(patch_group).delete(remove_group),
+        )
+        .route("/api/v1/tunnels", get(get_active_tunnels))
+        .route("/api/v1/tunnels/{tunnel_id}", delete(close_active_tunnel))
         .route("/api/v1/agent/update", post(trigger_agent_update))
         .route("/api/v1/alerts", get(get_alerts).post(post_alert))
+        .route("/api/v1/alerts/firing", get(get_firing_alerts))
         .route("/api/v1/alerts/{rule_id}", delete(remove_alert))
         .route("/api/v1/alerts/{rule_id}/test", post(test_alert))
         .route("/api/v1/ssh-keys", get(get_ssh_keys).post(post_ssh_key))
@@ -175,6 +199,7 @@ async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Respo
         "authenticated": user.is_some(),
         "user": user,
         "public_url": state.public_url,
+        "server_version": env!("CARGO_PKG_VERSION"),
     }))
     .into_response()
 }
@@ -479,6 +504,9 @@ async fn get_nodes(user: AuthUser, State(state): State<AppState>) -> Response {
                     if let Some(connected) = agents.get(&node.id) {
                         node.status = "online".to_string();
                         node.telemetry = connected.latest_telemetry.clone();
+                        if connected.agent_version.is_some() {
+                            node.agent_version = connected.agent_version.clone();
+                        }
                     }
                     node
                 })
@@ -512,9 +540,26 @@ async fn get_node_history(
     Json(history).into_response()
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 struct PatchNodeRequest {
-    tags: Vec<String>,
+    #[serde(default)]
+    tags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    group_id: Option<Option<Uuid>>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    tunnel_presets: Option<Vec<TunnelPreset>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    mac_address: Option<Option<String>>,
 }
 
 async fn patch_node(
@@ -524,26 +569,51 @@ async fn patch_node(
     Path(node_id): Path<Uuid>,
     Json(req): Json<PatchNodeRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    // Tags and group assignment require Admin; notes, tunnel_presets, mac_address allow Operator.
+    let needs_admin = req.tags.is_some() || req.group_id.is_some();
+    if needs_admin {
+        if let Err(resp) = user.require(Role::Admin) {
+            return resp;
+        }
+    } else if let Err(resp) = user.require(Role::Operator) {
         return resp;
     }
-    match db::update_node_tags(&state.db, node_id, &req.tags).await {
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+
+    let mac_opt = req
+        .mac_address
+        .as_ref()
+        .map(|inner| inner.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+
+    match db::update_node_fields(
+        &state.db,
+        node_id,
+        req.tags.as_deref(),
+        req.group_id,
+        req.notes.as_deref(),
+        req.tunnel_presets.as_deref(),
+        mac_opt,
+    )
+    .await
+    {
         Ok(true) => {
             db::write_audit_log(
                 &state.db,
                 Some(user.id),
                 &user.username,
-                "node.update_tags",
+                "node.update",
                 &node_id.to_string(),
                 Some(&peer_addr.ip().to_string()),
-                &format!("tags={:?}", req.tags),
+                "node metadata updated",
             )
             .await;
-            Json(serde_json::json!({ "status": "updated", "tags": req.tags })).into_response()
+            Json(serde_json::json!({ "status": "updated" })).into_response()
         }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => {
-            error!("update_node_tags failed: {err}");
+            error!("update_node_fields failed: {err}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -711,6 +781,7 @@ async fn handle_agent_socket(
             ConnectedAgent {
                 node_id,
                 hostname: initial_hostname.clone(),
+                agent_version: None,
                 yamux: yamux_handle,
                 control_tx,
                 disconnect_tx,
@@ -760,7 +831,7 @@ async fn handle_agent_socket(
                                     "received AgentHello"
                                 );
                                 if let Err(err) = db::update_node_metadata(
-                                    &state.db, node_id, &hostname, &os_info, &arch,
+                                    &state.db, node_id, &hostname, &os_info, &arch, &agent_version,
                                 )
                                 .await
                                 {
@@ -768,6 +839,7 @@ async fn handle_agent_socket(
                                 }
                                 if let Some(agent) = state.agents.write().await.get_mut(&node_id) {
                                     agent.hostname = hostname.clone();
+                                    agent.agent_version = Some(agent_version.clone());
                                 }
                                 let welcome = ControlMessage::ServerWelcome {
                                     node_id,
@@ -855,6 +927,33 @@ async fn handle_agent_socket(
                             ControlMessage::AgentLogs { request_id, lines } => {
                                 if let Some(tx) = state.pending_logs.write().await.remove(&request_id) {
                                     let _ = tx.send(lines);
+                                }
+                            }
+                            ControlMessage::ProcessesAndServices {
+                                request_id,
+                                processes,
+                                services,
+                                systemd_available,
+                            } => {
+                                if let Some(tx) =
+                                    state.pending_sysinfo.write().await.remove(&request_id)
+                                {
+                                    let _ = tx.send(ProcessesAndServicesOutcome {
+                                        processes,
+                                        services,
+                                        systemd_available,
+                                    });
+                                }
+                            }
+                            ControlMessage::ActionResult {
+                                request_id,
+                                success,
+                                message,
+                            } => {
+                                if let Some(tx) =
+                                    state.pending_actions.write().await.remove(&request_id)
+                                {
+                                    let _ = tx.send(ActionOutcome { success, message });
                                 }
                             }
                             other => {
@@ -1203,14 +1302,30 @@ async fn ws_tunnel_handler(
     )
     .await;
 
-    ws.on_upgrade(move |socket| handle_tunnel_ws(agent, socket, target_host, target_port))
+    let username = user.username.clone();
+    let client_ip = peer_addr.ip().to_string();
+
+    ws.on_upgrade(move |socket| {
+        handle_tunnel_ws(
+            state,
+            agent,
+            socket,
+            target_host,
+            target_port,
+            username,
+            client_ip,
+        )
+    })
 }
 
 async fn handle_tunnel_ws(
+    state: AppState,
     agent: ConnectedAgent,
     mut socket: WebSocket,
     target_host: String,
     target_port: u16,
+    username: String,
+    client_ip: String,
 ) {
     let mut agent_stream = match agent.yamux.open_stream().await {
         Ok(s) => s,
@@ -1240,9 +1355,35 @@ async fn handle_tunnel_ws(
         }
     }
 
+    let tunnel_id = Uuid::new_v4();
+    let (close_tx, mut close_rx) = watch::channel(false);
+    state.active_tunnels.write().await.insert(
+        tunnel_id,
+        ActiveTunnelEntry {
+            info: ActiveTunnelInfo {
+                id: tunnel_id,
+                node_id: agent.node_id,
+                hostname: agent.hostname.clone(),
+                target_host,
+                target_port,
+                username,
+                started_at: Utc::now().to_rfc3339(),
+                client_ip,
+            },
+            close_tx,
+        },
+    );
+
     let mut client_compat = WsByteStream::new(socket).compat();
     let mut agent_compat = agent_stream.compat();
-    let _ = tokio::io::copy_bidirectional(&mut client_compat, &mut agent_compat).await;
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client_compat, &mut agent_compat) => {}
+        _ = close_rx.changed() => {
+            info!(tunnel_id = %tunnel_id, "active tunnel closed by operator");
+        }
+    }
+
+    state.active_tunnels.write().await.remove(&tunnel_id);
 }
 
 // ---------------------------------------------------------------------------
@@ -2510,8 +2651,19 @@ async fn ws_vnc_handler(
     )
     .await;
 
-    ws.protocols(["binary"])
-        .on_upgrade(move |socket| handle_tunnel_ws(agent, socket, target_host, target_port))
+    let username = user.username.clone();
+    let client_ip = peer_addr.ip().to_string();
+    ws.protocols(["binary"]).on_upgrade(move |socket| {
+        handle_tunnel_ws(
+            state,
+            agent,
+            socket,
+            target_host,
+            target_port,
+            username,
+            client_ip,
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2896,4 +3048,558 @@ echo "==> parallax-agent installed and running!"
         script,
     )
         .into_response()
+}
+
+// ---------------------------------------------------------------------------
+// RMM Extensions: Sparkline Batch History, Groups/Sites, Active Tunnels,
+// Firing Alerts, Processes & Services, Power Actions
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize)]
+struct NodeSparklineSeries {
+    cpu: Vec<f32>,
+    ram: Vec<f32>,
+    net_rx: Vec<u64>,
+    net_tx: Vec<u64>,
+}
+
+async fn get_all_nodes_history(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    let nodes = match db::list_nodes(&state.db).await {
+        Ok(n) => n,
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let agents = state.agents.read().await;
+    let mut map: HashMap<String, NodeSparklineSeries> = HashMap::new();
+
+    for node in nodes.into_iter().filter(|n| user.can_access_node(&n.tags)) {
+        if let Some(agent) = agents.get(&node.id) {
+            let cpu = agent
+                .telemetry_history
+                .iter()
+                .map(|t| t.cpu_usage_percent)
+                .collect();
+            let ram = agent
+                .telemetry_history
+                .iter()
+                .map(|t| {
+                    if t.memory_total_bytes > 0 {
+                        ((t.memory_used_bytes as f64 / t.memory_total_bytes as f64) * 100.0) as f32
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let net_rx = agent
+                .telemetry_history
+                .iter()
+                .map(|t| t.net_rx_bytes_per_sec)
+                .collect();
+            let net_tx = agent
+                .telemetry_history
+                .iter()
+                .map(|t| t.net_tx_bytes_per_sec)
+                .collect();
+            map.insert(
+                node.id.to_string(),
+                NodeSparklineSeries {
+                    cpu,
+                    ram,
+                    net_rx,
+                    net_tx,
+                },
+            );
+        }
+    }
+
+    Json(map).into_response()
+}
+
+async fn get_groups(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::list_groups(&state.db).await {
+        Ok(groups) => Json(groups).into_response(),
+        Err(err) => {
+            error!("list_groups failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateGroupRequest {
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    icon: String,
+    #[serde(default)]
+    color: String,
+}
+
+async fn post_group(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateGroupRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    if req.name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "group name cannot be empty" })),
+        )
+            .into_response();
+    }
+    match db::create_group(&state.db, &req.name, &req.description, &req.icon, &req.color).await {
+        Ok(group) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "group.create",
+                &group.name,
+                Some(&peer_addr.ip().to_string()),
+                &format!("group_id={}", group.id),
+            )
+            .await;
+            (StatusCode::CREATED, Json(group)).into_response()
+        }
+        Err(err) => {
+            error!("create_group failed: {err}");
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "group name already exists or invalid" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchGroupRequest {
+    name: Option<String>,
+    description: Option<String>,
+    icon: Option<String>,
+    color: Option<String>,
+}
+
+async fn patch_group(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(group_id): Path<Uuid>,
+    Json(req): Json<PatchGroupRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::update_group(
+        &state.db,
+        group_id,
+        req.name.as_deref(),
+        req.description.as_deref(),
+        req.icon.as_deref(),
+        req.color.as_deref(),
+    )
+    .await
+    {
+        Ok(true) => Json(serde_json::json!({ "status": "updated" })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            error!("update_group failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn remove_group(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(group_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::delete_group(&state.db, group_id).await {
+        Ok(true) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "group.delete",
+                &group_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                "group deleted",
+            )
+            .await;
+            Json(serde_json::json!({ "status": "deleted" })).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            error!("delete_group failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn get_active_tunnels(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    let tunnels: Vec<ActiveTunnelInfo> = state
+        .active_tunnels
+        .read()
+        .await
+        .values()
+        .map(|entry| entry.info.clone())
+        .collect();
+    Json(tunnels).into_response()
+}
+
+async fn close_active_tunnel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(tunnel_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    let entry = state.active_tunnels.write().await.remove(&tunnel_id);
+    let Some(entry) = entry else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let _ = entry.close_tx.send(true);
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "tunnel.close",
+        &entry.info.hostname,
+        Some(&peer_addr.ip().to_string()),
+        &format!(
+            "tunnel_id={} target={}:{}",
+            tunnel_id, entry.info.target_host, entry.info.target_port
+        ),
+    )
+    .await;
+    Json(serde_json::json!({ "status": "closed" })).into_response()
+}
+
+async fn get_firing_alerts(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    let firing = state.firing_alerts.read().await.clone();
+    Json(firing).into_response()
+}
+
+#[derive(Deserialize)]
+struct ProcessesQuery {
+    limit: Option<usize>,
+}
+
+async fn get_node_processes(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(node_id): Path<Uuid>,
+    Query(query): Query<ProcessesQuery>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let agent = state.agents.read().await.get(&node_id).cloned();
+    let Some(agent) = agent else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline" })),
+        )
+            .into_response();
+    };
+
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_sysinfo.write().await.insert(request_id, tx);
+
+    if agent
+        .control_tx
+        .send(ControlMessage::FetchProcessesAndServices {
+            request_id,
+            limit: Some(query.limit.unwrap_or(80).clamp(10, 200)),
+        })
+        .await
+        .is_err()
+    {
+        state.pending_sysinfo.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+
+    match timeout(Duration::from_secs(10), rx).await {
+        Ok(Ok(data)) => Json(data).into_response(),
+        _ => {
+            state.pending_sysinfo.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "timed out waiting for process list" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct KillProcessRequest {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn kill_node_process(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path((node_id, pid)): Path<(Uuid, u32)>,
+    Json(req): Json<KillProcessRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let agent = state.agents.read().await.get(&node_id).cloned();
+    let Some(agent) = agent else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline" })),
+        )
+            .into_response();
+    };
+
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_actions.write().await.insert(request_id, tx);
+
+    if agent
+        .control_tx
+        .send(ControlMessage::KillProcess {
+            request_id,
+            pid,
+            force: req.force,
+        })
+        .await
+        .is_err()
+    {
+        state.pending_actions.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+
+    match timeout(Duration::from_secs(10), rx).await {
+        Ok(Ok(outcome)) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "process.kill",
+                &agent.hostname,
+                Some(&peer_addr.ip().to_string()),
+                &format!("pid={pid} force={} ok={}", req.force, outcome.success),
+            )
+            .await;
+            let status = if outcome.success {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "success": outcome.success,
+                    "message": outcome.message,
+                })),
+            )
+                .into_response()
+        }
+        _ => {
+            state.pending_actions.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "timed out waiting for kill result" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ServiceActionRequest {
+    unit: String,
+    action: String,
+}
+
+async fn node_service_action(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+    Json(req): Json<ServiceActionRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let agent = state.agents.read().await.get(&node_id).cloned();
+    let Some(agent) = agent else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline" })),
+        )
+            .into_response();
+    };
+
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_actions.write().await.insert(request_id, tx);
+
+    if agent
+        .control_tx
+        .send(ControlMessage::ServiceAction {
+            request_id,
+            unit: req.unit.clone(),
+            action: req.action.clone(),
+        })
+        .await
+        .is_err()
+    {
+        state.pending_actions.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+
+    match timeout(Duration::from_secs(15), rx).await {
+        Ok(Ok(outcome)) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "service.action",
+                &agent.hostname,
+                Some(&peer_addr.ip().to_string()),
+                &format!("unit={} action={} ok={}", req.unit, req.action, outcome.success),
+            )
+            .await;
+            let status = if outcome.success {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "success": outcome.success,
+                    "message": outcome.message,
+                })),
+            )
+                .into_response()
+        }
+        _ => {
+            state.pending_actions.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "timed out waiting for service action" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PowerActionRequest {
+    action: String,
+}
+
+async fn node_power_action(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+    Json(req): Json<PowerActionRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let agent = state.agents.read().await.get(&node_id).cloned();
+    let Some(agent) = agent else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline" })),
+        )
+            .into_response();
+    };
+
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_actions.write().await.insert(request_id, tx);
+
+    if agent
+        .control_tx
+        .send(ControlMessage::PowerAction {
+            request_id,
+            action: req.action.clone(),
+        })
+        .await
+        .is_err()
+    {
+        state.pending_actions.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+
+    match timeout(Duration::from_secs(10), rx).await {
+        Ok(Ok(outcome)) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "node.power",
+                &agent.hostname,
+                Some(&peer_addr.ip().to_string()),
+                &format!("action={} ok={}", req.action, outcome.success),
+            )
+            .await;
+            let status = if outcome.success {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "success": outcome.success,
+                    "message": outcome.message,
+                })),
+            )
+                .into_response()
+        }
+        _ => {
+            state.pending_actions.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "timed out waiting for power action" })),
+            )
+                .into_response()
+        }
+    }
 }

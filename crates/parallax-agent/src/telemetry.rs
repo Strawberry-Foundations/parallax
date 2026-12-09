@@ -1,12 +1,15 @@
 use std::collections::HashSet;
+use std::time::Instant;
 
 use chrono::Utc;
 use parallax_core::TelemetryPayload;
-use sysinfo::{Disks, System};
+use sysinfo::{Disks, Networks, System};
 
 pub struct TelemetryCollector {
     sys: System,
     disks: Disks,
+    networks: Networks,
+    last_net_sample: Instant,
 }
 
 impl TelemetryCollector {
@@ -15,13 +18,41 @@ impl TelemetryCollector {
         sys.refresh_cpu_usage();
         sys.refresh_memory();
         let disks = Disks::new_with_refreshed_list();
-        Self { sys, disks }
+        let networks = Networks::new_with_refreshed_list();
+        Self {
+            sys,
+            disks,
+            networks,
+            last_net_sample: Instant::now(),
+        }
     }
 
     pub fn collect(&mut self) -> TelemetryPayload {
         self.sys.refresh_cpu_usage();
         self.sys.refresh_memory();
         self.disks.refresh(true);
+        self.networks.refresh(true);
+
+        let now = Instant::now();
+        let elapsed_secs = now
+            .duration_since(self.last_net_sample)
+            .as_secs_f64()
+            .max(0.1);
+        self.last_net_sample = now;
+
+        let mut rx_delta: u64 = 0;
+        let mut tx_delta: u64 = 0;
+        for (iface, data) in self.networks.list() {
+            // Skip loopback interface for cleaner external network traffic readings
+            if iface == "lo" || iface.starts_with("lo0") {
+                continue;
+            }
+            rx_delta = rx_delta.saturating_add(data.received());
+            tx_delta = tx_delta.saturating_add(data.transmitted());
+        }
+
+        let net_rx_bytes_per_sec = (rx_delta as f64 / elapsed_secs) as u64;
+        let net_tx_bytes_per_sec = (tx_delta as f64 / elapsed_secs) as u64;
 
         let cpu_usage_percent = self.sys.global_cpu_usage();
         let memory_total_bytes = self.sys.total_memory();
@@ -59,6 +90,8 @@ impl TelemetryCollector {
             load_avg_5m: load.five,
             load_avg_15m: load.fifteen,
             uptime_secs: System::uptime(),
+            net_rx_bytes_per_sec,
+            net_tx_bytes_per_sec,
         }
     }
 }
