@@ -103,12 +103,15 @@ jobs:
           files: dist-release/*
           generate_release_notes: true
       - name: Push agent binaries to Parallax Server (optional)
-        if: ${{ secrets.PARALLAX_SERVER_URL != '' && secrets.PARALLAX_DEPLOY_TOKEN != '' }}
         env:
           PARALLAX_SERVER_URL: ${{ secrets.PARALLAX_SERVER_URL }}
           PARALLAX_DEPLOY_TOKEN: ${{ secrets.PARALLAX_DEPLOY_TOKEN }}
           RELEASE_VERSION: ${{ github.ref_name }}
         run: |
+          if [ -z "$PARALLAX_SERVER_URL" ] || [ -z "$PARALLAX_DEPLOY_TOKEN" ]; then
+            echo "PARALLAX_SERVER_URL or PARALLAX_DEPLOY_TOKEN not set; skipping server upload."
+            exit 0
+          fi
           VER="${RELEASE_VERSION#v}"
           upload_bin() {
             local os="$1"
