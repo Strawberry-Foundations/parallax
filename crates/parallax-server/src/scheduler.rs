@@ -17,7 +17,7 @@ fn field_matches(expr: &str, value: u32) -> bool {
         let part = part.trim();
         if let Some(step_str) = part.strip_prefix("*/") {
             if let Ok(step) = step_str.parse::<u32>() {
-                if step > 0 && value % step == 0 {
+                if step > 0 && value.is_multiple_of(step) {
                     return true;
                 }
             }
@@ -124,8 +124,8 @@ pub async fn execute_scheduled_job(state: &AppState, job: &ScheduledJobRecord) -
             {
                 dispatched += 1;
             }
-        } else if job.run_if_offline {
-            if db::enqueue_pending_task(
+        } else if job.run_if_offline
+            && db::enqueue_pending_task(
                 &state.db,
                 node.id,
                 job.script_id,
@@ -142,7 +142,6 @@ pub async fn execute_scheduled_job(state: &AppState, job: &ScheduledJobRecord) -
             {
                 queued += 1;
             }
-        }
     }
 
     let status_msg = if queued > 0 {

@@ -401,7 +401,7 @@ fn parse_snmp_response(buf: &[u8]) -> Option<Vec<(Vec<u32>, SnmpValue)>> {
             0x04 => SnmpValue::OctetString(val_bytes.to_vec()),
             0x41 | 0x42 | 0x46 => SnmpValue::Counter(decode_unsigned_int(val_bytes)), // Counter32, Gauge32, Counter64
             0x43 => SnmpValue::TimeTicks(decode_unsigned_int(val_bytes)),
-            0x80 | 0x81 | 0x82 => continue, // noSuchObject / noSuchInstance / endOfMibView
+            0x80..=0x82 => continue, // noSuchObject / noSuchInstance / endOfMibView
             _ => SnmpValue::Other,
         };
         out.push((oid, val));
