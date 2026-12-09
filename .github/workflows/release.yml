@@ -49,12 +49,12 @@ jobs:
           - target: x86_64-unknown-linux-musl
             packages: "-p parallax-server -p parallax-agent -p parallax-cli"
             ext: ""
-            install_cmd: "pipx install cargo-zigbuild && pipx install ziglang"
+            install_cmd: "pipx install cargo-zigbuild && pipx inject cargo-zigbuild ziglang"
             use_zigbuild: "true"
           - target: aarch64-unknown-linux-musl
             packages: "-p parallax-agent -p parallax-cli"
             ext: ""
-            install_cmd: "pipx install cargo-zigbuild && pipx install ziglang"
+            install_cmd: "pipx install cargo-zigbuild && pipx inject cargo-zigbuild ziglang"
             use_zigbuild: "true"
           - target: x86_64-pc-windows-gnu
             packages: "-p parallax-agent -p parallax-cli"
