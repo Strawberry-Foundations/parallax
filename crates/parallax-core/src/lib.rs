@@ -11,8 +11,9 @@ pub use framing::{
     PtyOutputFrame, MAX_CONTROL_FRAME_BYTES, MAX_FILE_FRAME_BYTES,
 };
 pub use protocol::{
-    ControlMessage, EnrollRequest, EnrollResponse, FileEntry, FileRequest, FileResponse,
-    NodeGroup, NodeSummary, ProcessInfo, PtyResize, ScriptRecord, ScriptRunRecord, StreamKind,
+    ContainerInfo, ControlMessage, DiscoveredHost, DiskPartitionInfo, EnrollRequest,
+    EnrollResponse, FileEntry, FileRequest, FileResponse, HostDetails, NetInterfaceInfo,
+    NodeSummary, ProcessInfo, PtyResize, ScriptRecord, ScriptRunRecord, SiteSummary, StreamKind,
     StreamOpenAck, StreamOpenHeader, SystemdUnitInfo, TelemetryPayload, TerminalSessionSummary,
     TunnelPreset, TunnelRequest,
 };

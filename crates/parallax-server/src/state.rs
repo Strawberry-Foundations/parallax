@@ -3,13 +3,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use parallax_core::{
-    ControlMessage, ProcessInfo, SystemdUnitInfo, TelemetryPayload, YamuxHandle,
+    ContainerInfo, ControlMessage, DiscoveredHost, HostDetails, ProcessInfo, SystemdUnitInfo,
+    TelemetryPayload, YamuxHandle,
 };
 use serde::Serialize;
 use sqlx::SqlitePool;
 use tokio::sync::{mpsc, oneshot, watch, RwLock};
 use uuid::Uuid;
 
+use crate::netdev::NetworkDeviceRuntime;
 use crate::ratelimit::RateLimiter;
 
 pub const MAX_TELEMETRY_HISTORY: usize = 60;
@@ -32,6 +34,18 @@ pub struct ProcessesAndServicesOutcome {
 pub struct ActionOutcome {
     pub success: bool,
     pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ContainersOutcome {
+    pub runtime: Option<String>,
+    pub containers: Vec<ContainerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SubnetScanOutcome {
+    pub subnet: String,
+    pub hosts: Vec<DiscoveredHost>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,6 +88,7 @@ pub struct ConnectedAgent {
     pub control_tx: mpsc::Sender<ControlMessage>,
     pub disconnect_tx: watch::Sender<bool>,
     pub latest_telemetry: Option<TelemetryPayload>,
+    pub host_details: Option<HostDetails>,
     pub telemetry_history: VecDeque<TelemetryPayload>,
 }
 
@@ -95,6 +110,7 @@ pub struct AppState {
     pub require_tls: bool,
     pub rate_limiter: RateLimiter,
     pub agents: Arc<RwLock<HashMap<Uuid, ConnectedAgent>>>,
+    pub netdev_states: Arc<RwLock<HashMap<Uuid, NetworkDeviceRuntime>>>,
     pub active_tunnels: Arc<RwLock<HashMap<Uuid, ActiveTunnelEntry>>>,
     pub firing_alerts: Arc<RwLock<Vec<FiringAlert>>>,
     pub pending_scripts: Arc<RwLock<HashMap<Uuid, oneshot::Sender<ScriptRunOutcome>>>>,
@@ -102,6 +118,8 @@ pub struct AppState {
     pub pending_sysinfo:
         Arc<RwLock<HashMap<Uuid, oneshot::Sender<ProcessesAndServicesOutcome>>>>,
     pub pending_actions: Arc<RwLock<HashMap<Uuid, oneshot::Sender<ActionOutcome>>>>,
+    pub pending_containers: Arc<RwLock<HashMap<Uuid, oneshot::Sender<ContainersOutcome>>>>,
+    pub pending_scans: Arc<RwLock<HashMap<Uuid, oneshot::Sender<SubnetScanOutcome>>>>,
 }
 
 impl AppState {
@@ -118,12 +136,15 @@ impl AppState {
             require_tls,
             rate_limiter: RateLimiter::new(),
             agents: Arc::new(RwLock::new(HashMap::new())),
+            netdev_states: Arc::new(RwLock::new(HashMap::new())),
             active_tunnels: Arc::new(RwLock::new(HashMap::new())),
             firing_alerts: Arc::new(RwLock::new(Vec::new())),
             pending_scripts: Arc::new(RwLock::new(HashMap::new())),
             pending_logs: Arc::new(RwLock::new(HashMap::new())),
             pending_sysinfo: Arc::new(RwLock::new(HashMap::new())),
             pending_actions: Arc::new(RwLock::new(HashMap::new())),
+            pending_containers: Arc::new(RwLock::new(HashMap::new())),
+            pending_scans: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 

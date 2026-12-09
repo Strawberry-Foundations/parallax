@@ -5,13 +5,15 @@ import {
   Bell,
   CheckCircle2,
   Send,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { api } from '../api';
-import type { AlertRuleRecord, FiringAlert, Role } from '../types';
+import type { AlertRuleRecord, FiringAlert, Role, ScriptRecord, SiteSummary } from '../types';
 
 interface AlertsViewProps {
   userRole: Role;
+  activeSite: SiteSummary | null;
   firingAlerts: FiringAlert[];
   onOpenNode: (nodeId: string) => void;
   onToast: (msg: string) => void;
@@ -19,20 +21,30 @@ interface AlertsViewProps {
 
 export function AlertsView({
   userRole,
+  activeSite,
   firingAlerts,
   onOpenNode,
   onToast,
 }: AlertsViewProps) {
   const [alerts, setAlerts] = useState<AlertRuleRecord[]>([]);
+  const [scripts, setScripts] = useState<ScriptRecord[]>([]);
+  const [includeGlobal, setIncludeGlobal] = useState(true);
   const [name, setName] = useState('High CPU');
   const [metric, setMetric] = useState('cpu');
   const [threshold, setThreshold] = useState(90);
   const [webhookType, setWebhookType] = useState('discord');
   const [webhookUrl, setWebhookUrl] = useState('');
+  const [remScriptId, setRemScriptId] = useState('');
+  const [remCommand, setRemCommand] = useState('');
 
   async function refresh() {
     try {
-      setAlerts(await api.listAlerts());
+      const [a, s] = await Promise.all([
+        api.listAlerts(activeSite?.id ?? null, includeGlobal),
+        api.listScripts(),
+      ]);
+      setAlerts(a);
+      setScripts(s);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed to load alerts');
     }
@@ -41,7 +53,7 @@ export function AlertsView({
   useEffect(() => {
     refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [activeSite?.id, includeGlobal]);
 
   return (
     <div className="max-w-6xl space-y-5">
@@ -52,14 +64,25 @@ export function AlertsView({
             Schwellenwert-Überwachung für CPU, RAM, Disk und Offline-Zeiten mit Discord, Ntfy, Gotify & Webhooks.
           </p>
         </div>
-        <span
-          className="inline-flex items-center gap-1.5 text-xs font-semibold px-3.5 py-1.5 rounded-full"
-          style={
-            firingAlerts.length > 0
-              ? { background: 'var(--md-offline-container)', color: 'var(--md-offline)' }
-              : { background: 'var(--md-online-container)', color: 'var(--md-online)' }
-          }
-        >
+        <div className="flex flex-wrap items-center gap-2.5">
+          {activeSite && (
+            <label className="inline-flex items-center gap-1.5 text-xs font-medium px-3 py-1.5 rounded-full cursor-pointer select-none" style={{ background: 'var(--md-surface-container)' }}>
+              <input
+                type="checkbox"
+                checked={includeGlobal}
+                onChange={(e) => setIncludeGlobal(e.target.checked)}
+              />
+              Globale Regeln anzeigen
+            </label>
+          )}
+          <span
+            className="inline-flex items-center gap-1.5 text-xs font-semibold px-3.5 py-1.5 rounded-full"
+            style={
+              firingAlerts.length > 0
+                ? { background: 'var(--md-offline-container)', color: 'var(--md-offline)' }
+                : { background: 'var(--md-online-container)', color: 'var(--md-online)' }
+            }
+          >
           {firingAlerts.length > 0 ? (
             <>
               <AlertTriangle className="w-3.5 h-3.5" />
@@ -72,6 +95,7 @@ export function AlertsView({
             </>
           )}
         </span>
+        </div>
       </div>
 
       {/* Firing Alerts Banner */}
@@ -183,12 +207,12 @@ export function AlertsView({
               <option value="generic">Generic JSON</option>
             </select>
           </div>
-          <div className="flex-1 min-w-[220px]">
+          <div className="flex-1 min-w-[200px]">
             <label
               className="block text-[11px] font-semibold mb-1.5 pl-1"
               style={{ color: 'var(--md-on-surface-variant)' }}
             >
-              Webhook URL
+              Webhook URL (optional bei Auto-Remediation)
             </label>
             <input
               value={webhookUrl}
@@ -197,29 +221,77 @@ export function AlertsView({
               className="m3-input w-full px-3 py-2 text-xs font-mono"
             />
           </div>
-          <button
-            onClick={async () => {
-              if (!webhookUrl.trim()) return onToast('Bitte Webhook-URL eingeben');
-              try {
-                await api.createAlert({
-                  name: name.trim() || 'Alert',
-                  metric,
-                  threshold,
-                  webhook_url: webhookUrl.trim(),
-                  webhook_type: webhookType,
-                });
-                setWebhookUrl('');
-                onToast('Alert-Regel erstellt.');
-                refresh();
-              } catch (err) {
-                onToast(err instanceof Error ? err.message : 'Fehler beim Erstellen');
-              }
-            }}
-            className="m3-btn-filled px-4 py-2 text-xs inline-flex items-center gap-1.5"
-          >
-            <Bell className="w-3.5 h-3.5" />
-            Regel hinzufügen
-          </button>
+          <div className="w-full pt-2 border-t flex flex-wrap items-end gap-3" style={{ borderColor: 'var(--md-outline-variant)' }}>
+            <div>
+              <label
+                className="block text-[11px] font-semibold mb-1.5 pl-1"
+                style={{ color: 'var(--md-on-surface-variant)' }}
+              >
+                Auto-Remediation Skript (optional)
+              </label>
+              <select
+                value={remScriptId}
+                onChange={(e) => {
+                  const sid = e.target.value;
+                  setRemScriptId(sid);
+                  const found = scripts.find((s) => s.id === sid);
+                  if (found) setRemCommand(found.content);
+                }}
+                className="m3-input px-3 py-2 text-xs"
+              >
+                <option value="">Kein gespeichertes Skript</option>
+                {scripts.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex-1 min-w-[220px]">
+              <label
+                className="block text-[11px] font-semibold mb-1.5 pl-1"
+                style={{ color: 'var(--md-on-surface-variant)' }}
+              >
+                Self-Healing Shell-Befehl (wird automatisch auf dem Node ausgeführt)
+              </label>
+              <input
+                value={remCommand}
+                onChange={(e) => setRemCommand(e.target.value)}
+                placeholder="z. B. docker system prune -f oder systemctl restart mediamtx"
+                className="m3-input w-full px-3 py-2 text-xs font-mono"
+              />
+            </div>
+            <button
+              onClick={async () => {
+                if (!webhookUrl.trim() && !remCommand.trim()) {
+                  return onToast('Bitte Webhook-URL oder Auto-Remediation-Befehl angeben');
+                }
+                try {
+                  await api.createAlert({
+                    name: name.trim() || 'Alert',
+                    metric,
+                    threshold,
+                    webhook_url: webhookUrl.trim(),
+                    webhook_type: webhookType,
+                    site_id: activeSite?.id ?? null,
+                    remediation_script_id: remScriptId || null,
+                    remediation_command: remCommand.trim() || null,
+                  });
+                  setWebhookUrl('');
+                  setRemScriptId('');
+                  setRemCommand('');
+                  onToast('Alert-Regel erstellt.');
+                  refresh();
+                } catch (err) {
+                  onToast(err instanceof Error ? err.message : 'Fehler beim Erstellen');
+                }
+              }}
+              className="m3-btn-filled px-4 py-2 text-xs inline-flex items-center gap-1.5"
+            >
+              <Bell className="w-3.5 h-3.5" />
+              Regel hinzufügen
+            </button>
+          </div>
         </div>
       )}
 
@@ -257,7 +329,36 @@ export function AlertsView({
                 const ruleFiringCount = firingAlerts.filter((f) => f.rule_id === r.id).length;
                 return (
                   <tr key={r.id} className="hover:bg-[var(--md-surface-low)] transition-colors">
-                    <td className="px-5 py-3 font-semibold">{r.name}</td>
+                    <td className="px-5 py-3">
+                      <div className="flex items-center gap-2">
+                        <span className="font-semibold">{r.name}</span>
+                        <span
+                          className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded-full"
+                          style={{
+                            background: r.site_id
+                              ? 'var(--md-primary-container)'
+                              : 'var(--md-surface-container)',
+                            color: r.site_id
+                              ? 'var(--md-on-primary-container)'
+                              : 'var(--md-on-surface-muted)',
+                          }}
+                        >
+                          {r.site_id ? 'Standort' : 'Global'}
+                        </span>
+                      </div>
+                      {r.remediation_command && (
+                        <div
+                          className="text-[10px] mt-0.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-full"
+                          style={{
+                            background: 'var(--md-tertiary-container)',
+                            color: 'var(--md-on-tertiary-container)',
+                          }}
+                        >
+                          <Sparkles className="w-2.5 h-2.5" />
+                          Auto-Heal: {r.remediation_command.slice(0, 42)}
+                        </div>
+                      )}
+                    </td>
                     <td className="px-5 py-3" style={{ color: 'var(--md-primary)' }}>
                       {r.metric} ≥ {r.threshold}
                       {r.metric === 'offline' ? 's' : '%'}

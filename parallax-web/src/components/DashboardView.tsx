@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   ArrowUpRight,
   BellOff,
+  BookOpen,
   Copy,
+  Download,
   FolderOpen,
+  Globe,
   HardDrive,
   History,
   LayoutGrid,
@@ -17,6 +21,7 @@ import {
   RotateCw,
   ScrollText,
   Server,
+  Settings,
   Sparkles,
   Table2,
   Tag,
@@ -29,37 +34,48 @@ import { useI18n } from '../i18n';
 import type {
   AuditLogRecord,
   AuthUser,
-  NodeGroup,
   NodeSparklineSeries,
   NodeSummary,
+  SiteSummary,
   TerminalSessionSummary,
 } from '../types';
-import { renderGroupIcon } from './GroupsModal';
 import { RingGauge } from './RingGauge';
 import { Sparkline } from './Sparkline';
+import { renderSiteIcon } from './WorkspaceSwitcher';
 
-export type DashboardNodeTab = 'overview' | 'terminal' | 'processes' | 'files' | 'vnc' | 'logs';
+export type DashboardNodeTab =
+  | 'overview'
+  | 'terminal'
+  | 'processes'
+  | 'containers'
+  | 'files'
+  | 'vnc'
+  | 'logs';
 export type DashboardGlobalSection =
   | 'dashboard'
+  | 'netdev'
   | 'alerts'
   | 'tunnels'
   | 'updates'
   | 'scripts'
   | 'replays'
   | 'users'
-  | 'security';
+  | 'security'
+  | 'site-settings';
 
 interface DashboardViewProps {
   user: AuthUser;
   nodes: NodeSummary[];
-  groups: NodeGroup[];
-  selectedGroupId: string; // 'all' | 'ungrouped' | group.id
-  onSelectGroup: (groupId: string) => void;
-  onOpenGroupsModal: () => void;
+  sites: SiteSummary[];
+  activeSite: SiteSummary | null;
+  onSelectSite: (site: SiteSummary | null) => void;
+  onOpenEnrollModal: () => void;
+  onOpenSiteSettings: () => void;
   nodeHistories: Record<string, NodeSparklineSeries>;
   serverVersion: string;
   publicUrl: string;
   onOpenNode: (nodeId: string, tab?: DashboardNodeTab) => void;
+  onOpenDockedTerminal: (node: NodeSummary) => void;
   onNavigateGlobal: (section: DashboardGlobalSection) => void;
   onBulkRunScripts: (nodeIds: string[]) => void;
   onRefreshNodes: () => void;
@@ -71,14 +87,16 @@ const VIEW_MODE_KEY = 'parallax.dashboard.viewMode';
 export function DashboardView({
   user,
   nodes,
-  groups,
-  selectedGroupId,
-  onSelectGroup,
-  onOpenGroupsModal,
+  sites,
+  activeSite,
+  onSelectSite,
+  onOpenEnrollModal,
+  onOpenSiteSettings,
   nodeHistories,
   serverVersion,
   publicUrl,
   onOpenNode,
+  onOpenDockedTerminal,
   onNavigateGlobal,
   onBulkRunScripts,
   onRefreshNodes,
@@ -99,9 +117,10 @@ export function DashboardView({
   }, [viewMode]);
 
   useEffect(() => {
-    api.listRecordings().then(setRecordings).catch(() => {});
+    api.listRecordings(activeSite?.id ?? null).then(setRecordings).catch(() => {});
     api.listAuditLogs().then(setAudit).catch(() => {});
-  }, []);
+    setSelectedIds([]);
+  }, [activeSite?.id]);
 
   useEffect(() => {
     const closeMenu = () => setPowerMenuNodeId(null);
@@ -109,20 +128,37 @@ export function DashboardView({
     return () => window.removeEventListener('click', closeMenu);
   }, []);
 
-  const groupMap = useMemo(() => {
-    const m = new Map<string, NodeGroup>();
-    for (const g of groups) m.set(g.id, g);
+  const siteMap = useMemo(() => {
+    const m = new Map<string, SiteSummary>();
+    for (const s of sites) m.set(s.id, s);
     return m;
-  }, [groups]);
+  }, [sites]);
 
-  // Filter nodes by selected Site / Group
-  const scopedNodes = useMemo(() => {
-    if (selectedGroupId === 'all') return nodes;
-    if (selectedGroupId === 'ungrouped') return nodes.filter((n) => !n.group_id);
-    return nodes.filter((n) => n.group_id === selectedGroupId);
-  }, [nodes, selectedGroupId]);
+  // Nodes passed into DashboardView are already scoped to activeSite by App.tsx
+  const scopedNodes = nodes;
 
-  const ungroupedCount = useMemo(() => nodes.filter((n) => !n.group_id).length, [nodes]);
+  const scopedAudit = useMemo(() => {
+    if (!activeSite) return audit;
+    const hostnames = new Set(scopedNodes.map((n) => n.hostname.toLowerCase()));
+    const ids = new Set(scopedNodes.map((n) => n.id.toLowerCase()));
+    return audit.filter((log) => {
+      const target = (log.target ?? '').toLowerCase();
+      return (
+        target.includes(activeSite.name.toLowerCase()) ||
+        target.includes(activeSite.slug.toLowerCase()) ||
+        Array.from(hostnames).some((h) => target.includes(h)) ||
+        Array.from(ids).some((id) => target.includes(id))
+      );
+    });
+  }, [audit, activeSite, scopedNodes]);
+
+  const gatewayNode = useMemo(
+    () =>
+      activeSite?.gateway_node_id
+        ? scopedNodes.find((n) => n.id === activeSite.gateway_node_id) ?? null
+        : null,
+    [activeSite?.gateway_node_id, scopedNodes]
+  );
 
   const onlineNodes = scopedNodes.filter((n) => n.status === 'online');
   const withTelemetry = onlineNodes.filter((n) => n.telemetry);
@@ -174,11 +210,6 @@ export function DashboardView({
     return { aggCpuSeries: cpuArr, aggRamSeries: ramArr };
   }, [scopedNodes, nodeHistories]);
 
-  const activeGroupObj =
-    selectedGroupId !== 'all' && selectedGroupId !== 'ungrouped'
-      ? groupMap.get(selectedGroupId)
-      : null;
-
   function copyTunnelSnippet(node: NodeSummary) {
     const preset = node.tunnel_presets?.[0];
     const localPort = preset?.local_port ?? 9000;
@@ -201,7 +232,16 @@ export function DashboardView({
   }
 
   async function handleWol(node: NodeSummary) {
-    const relay = nodes.find((n) => n.status === 'online' && n.id !== node.id);
+    const preferredGateway =
+      activeSite?.gateway_node_id
+        ? nodes.find(
+            (n) =>
+              n.id === activeSite.gateway_node_id &&
+              n.status === 'online' &&
+              n.id !== node.id
+          )
+        : undefined;
+    const relay = preferredGateway ?? nodes.find((n) => n.status === 'online' && n.id !== node.id);
     if (!relay) {
       return onToast('Kein Online-Relay-Gerät für Wake-on-LAN verfügbar.');
     }
@@ -221,10 +261,10 @@ export function DashboardView({
     );
   }
 
-  async function handleBulkAssignGroup(targetGroupId: string) {
-    const gid = targetGroupId === '' ? null : targetGroupId;
+  async function handleBulkAssignSite(targetSiteId: string) {
+    const sid = targetSiteId === '' ? null : targetSiteId;
     try {
-      await Promise.all(selectedIds.map((id) => api.updateNode(id, { group_id: gid })));
+      await Promise.all(selectedIds.map((id) => api.updateNode(id, { site_id: sid })));
       onToast(`${selectedIds.length} Gerät(e) verschoben.`);
       setSelectedIds([]);
       onRefreshNodes();
@@ -334,9 +374,9 @@ export function DashboardView({
 
   return (
     <div className="max-w-7xl space-y-5">
-      {/* Expressive Landing Hero */}
+      {/* Expressive Landing Hero (Global Fleet vs. Dedicated Customer/Site Workspace) */}
       <div className="m3-expressive-hero p-6 flex flex-wrap items-center justify-between gap-4">
-        <div className="space-y-1.5 max-w-xl">
+        <div className="space-y-1.5 max-w-2xl">
           <div className="flex flex-wrap items-center gap-2">
             <span
               className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-semibold"
@@ -345,31 +385,62 @@ export function DashboardView({
                 color: 'var(--md-on-primary-container)',
               }}
             >
-              <Sparkles className="w-3.5 h-3.5" />
-              {activeGroupObj ? activeGroupObj.name : t('dash.badge')}
+              {activeSite ? (
+                renderSiteIcon(activeSite.icon, 'w-3.5 h-3.5')
+              ) : (
+                <Sparkles className="w-3.5 h-3.5" />
+              )}
+              {activeSite ? `Workspace · ${activeSite.slug}` : t('dash.badge')}
             </span>
-            {activeGroupObj?.description && (
-              <span className="text-xs" style={{ color: 'var(--md-on-surface-variant)' }}>
-                {activeGroupObj.description}
+            {activeSite?.subnet_cidr && (
+              <span
+                className="text-[11px] font-mono px-2.5 py-0.5 rounded-full"
+                style={{
+                  background: 'var(--md-surface-container)',
+                  color: 'var(--md-on-surface-variant)',
+                }}
+              >
+                {activeSite.subnet_cidr}
+              </span>
+            )}
+            {gatewayNode && (
+              <span
+                className="text-[11px] font-mono px-2.5 py-0.5 rounded-full inline-flex items-center gap-1"
+                style={{
+                  background:
+                    gatewayNode.status === 'online'
+                      ? 'var(--md-online-container)'
+                      : 'var(--md-offline-container)',
+                  color:
+                    gatewayNode.status === 'online' ? 'var(--md-online)' : 'var(--md-offline)',
+                }}
+              >
+                <Zap className="w-3 h-3" />
+                GW: {gatewayNode.hostname}
               </span>
             )}
           </div>
           <h1 className="text-2xl sm:text-3xl m3-display">
-            {t('dash.greeting')}, {user.display_name || user.username}
+            {activeSite
+              ? activeSite.name
+              : `${t('dash.greeting')}, ${user.display_name || user.username}`}
           </h1>
           <p className="text-xs leading-relaxed" style={{ color: 'var(--md-on-surface-variant)' }}>
-            {t('dash.subtitle')}
+            {activeSite
+              ? activeSite.client_info ||
+                `Isolierter Standort-Workspace · ${onlineNodes.length}/${scopedNodes.length} Geräte online`
+              : t('dash.subtitle')}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {user.role === 'admin' && (
             <button
-              onClick={() => onNavigateGlobal('security')}
+              onClick={() => (activeSite ? onOpenEnrollModal() : onNavigateGlobal('security'))}
               className="m3-btn-filled px-4 py-2.5 text-xs inline-flex items-center gap-1.5"
             >
               <Plus className="w-4 h-4" />
-              {t('dash.addNode')}
+              {activeSite ? 'Gerät zu diesem Standort hinzufügen' : t('dash.addNode')}
             </button>
           )}
           <button
@@ -379,102 +450,17 @@ export function DashboardView({
             <Wrench className="w-4 h-4" />
             {t('dash.runScript')}
           </button>
-        </div>
-      </div>
-
-      {/* Site / Group Switcher Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-1">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <button
-            onClick={() => {
-              onSelectGroup('all');
-              setSelectedIds([]);
-            }}
-            className="px-3.5 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-all"
-            style={
-              selectedGroupId === 'all'
-                ? {
-                    background: 'var(--md-primary-container)',
-                    color: 'var(--md-on-primary-container)',
-                  }
-                : {
-                    background: 'var(--md-surface-container)',
-                    color: 'var(--md-on-surface-variant)',
-                  }
-            }
-          >
-            <Server className="w-3.5 h-3.5" />
-            {t('nav.allSites')}
-            <span className="font-mono opacity-75">({nodes.length})</span>
-          </button>
-
-          {groups.map((g) => {
-            const gNodes = nodes.filter((n) => n.group_id === g.id);
-            const gOnline = gNodes.filter((n) => n.status === 'online').length;
-            const active = selectedGroupId === g.id;
-            return (
-              <button
-                key={g.id}
-                onClick={() => {
-                  onSelectGroup(g.id);
-                  setSelectedIds([]);
-                }}
-                className="px-3.5 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-all"
-                style={
-                  active
-                    ? {
-                        background: 'var(--md-primary-container)',
-                        color: 'var(--md-on-primary-container)',
-                      }
-                    : {
-                        background: 'var(--md-surface-container)',
-                        color: 'var(--md-on-surface-variant)',
-                      }
-                }
-              >
-                {renderGroupIcon(g.icon, 'w-3.5 h-3.5')}
-                <span>{g.name}</span>
-                <span className="font-mono opacity-75">
-                  {gOnline}/{gNodes.length}
-                </span>
-              </button>
-            );
-          })}
-
-          {groups.length > 0 && ungroupedCount > 0 && (
+          {activeSite && user.role === 'admin' && (
             <button
-              onClick={() => {
-                onSelectGroup('ungrouped');
-                setSelectedIds([]);
-              }}
-              className="px-3 py-1.5 rounded-full text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-all"
-              style={
-                selectedGroupId === 'ungrouped'
-                  ? {
-                      background: 'var(--md-primary-container)',
-                      color: 'var(--md-on-primary-container)',
-                    }
-                  : {
-                      background: 'var(--md-surface-container)',
-                      color: 'var(--md-on-surface-variant)',
-                    }
-              }
+              onClick={onOpenSiteSettings}
+              className="m3-btn-tonal px-3.5 py-2.5 text-xs inline-flex items-center gap-1.5"
+              title="Standort-Einstellungen, Subnetz, Gateway & Runbook"
             >
-              {t('nav.ungrouped')}
-              <span className="font-mono opacity-75">({ungroupedCount})</span>
+              <Settings className="w-4 h-4" />
+              Settings
             </button>
           )}
         </div>
-
-        {user.role === 'admin' && (
-          <button
-            onClick={onOpenGroupsModal}
-            className="m3-btn-tonal px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            {t('nav.manageGroups')}
-          </button>
-        )}
       </div>
 
       {/* Fleet / Site KPI Bento with Historical Sparklines */}
@@ -585,6 +571,134 @@ export function DashboardView({
         </button>
       </div>
 
+      {/* Site Runbook Card (when inside a site workspace with notes) */}
+      {activeSite && activeSite.notes.trim() !== '' && (
+        <div className="m3-card p-5 space-y-2.5 m3-enter">
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-xs font-bold flex items-center gap-2">
+              <BookOpen className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+              Standort-Runbook · {activeSite.name}
+            </div>
+            {user.role === 'admin' && (
+              <button
+                onClick={onOpenSiteSettings}
+                className="m3-btn-tonal px-2.5 py-1 text-[11px]"
+              >
+                Bearbeiten
+              </button>
+            )}
+          </div>
+          <pre
+            className="text-xs font-mono whitespace-pre-wrap leading-relaxed rounded-2xl p-3.5"
+            style={{
+              background: 'var(--md-surface-low)',
+              color: 'var(--md-on-surface-variant)',
+            }}
+          >
+            {activeSite.notes}
+          </pre>
+        </div>
+      )}
+
+      {/* Global Mode: Sites / Customers Health Overview */}
+      {!activeSite && sites.length > 0 && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between px-1">
+            <h2 className="text-base font-bold tracking-tight flex items-center gap-2">
+              <Globe className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+              Standorte & Kunden
+              <span className="text-xs font-mono opacity-60">({sites.length})</span>
+            </h2>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3.5">
+            {sites.map((s) => {
+              const healthColor =
+                s.health_score >= 90
+                  ? 'var(--md-online)'
+                  : s.health_score >= 60
+                    ? 'var(--md-warn)'
+                    : 'var(--md-offline)';
+              const healthBg =
+                s.health_score >= 90
+                  ? 'var(--md-online-container)'
+                  : s.health_score >= 60
+                    ? 'var(--md-warn-container)'
+                    : 'var(--md-offline-container)';
+              return (
+                <button
+                  key={s.id}
+                  onClick={() => onSelectSite(s)}
+                  className="m3-card m3-card-interactive p-4 text-left space-y-3 cursor-pointer m3-enter"
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <div
+                        className="w-9 h-9 rounded-2xl flex items-center justify-center shrink-0"
+                        style={{
+                          background: 'var(--md-primary-container)',
+                          color: 'var(--md-on-primary-container)',
+                        }}
+                      >
+                        {renderSiteIcon(s.icon, 'w-4 h-4')}
+                      </div>
+                      <div className="min-w-0">
+                        <div className="font-bold text-sm truncate">{s.name}</div>
+                        <div
+                          className="text-[11px] font-mono truncate"
+                          style={{ color: 'var(--md-on-surface-muted)' }}
+                        >
+                          {s.subnet_cidr || s.client_info || s.slug}
+                        </div>
+                      </div>
+                    </div>
+                    <span
+                      className="text-[11px] font-mono font-bold px-2.5 py-0.5 rounded-full shrink-0"
+                      style={{ background: healthBg, color: healthColor }}
+                    >
+                      {s.health_score}%
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-3 gap-2 text-[11px] font-mono">
+                    <div
+                      className="rounded-xl px-2.5 py-1.5"
+                      style={{ background: 'var(--md-surface-low)' }}
+                    >
+                      <div className="text-[9px] uppercase opacity-65">Agents</div>
+                      <div className="font-bold tabular-nums">
+                        {s.online_nodes}/{s.total_nodes}
+                      </div>
+                    </div>
+                    <div
+                      className="rounded-xl px-2.5 py-1.5"
+                      style={{ background: 'var(--md-surface-low)' }}
+                    >
+                      <div className="text-[9px] uppercase opacity-65">Ø CPU</div>
+                      <div className="font-bold tabular-nums">{s.avg_cpu.toFixed(0)}%</div>
+                    </div>
+                    <div
+                      className="rounded-xl px-2.5 py-1.5"
+                      style={{ background: 'var(--md-surface-low)' }}
+                    >
+                      <div className="text-[9px] uppercase opacity-65">Alerts</div>
+                      <div
+                        className="font-bold tabular-nums inline-flex items-center gap-1"
+                        style={{
+                          color: s.firing_alerts > 0 ? 'var(--md-offline)' : 'var(--md-online)',
+                        }}
+                      >
+                        {s.firing_alerts > 0 && <AlertTriangle className="w-3 h-3" />}
+                        {s.firing_alerts}
+                      </div>
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Connected Devices Section with Cards <-> Compact Table Switch */}
       <div className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3 px-1">
@@ -653,23 +767,36 @@ export function DashboardView({
               )}
               {user.role === 'admin' && (
                 <>
+                  <button
+                    onClick={async () => {
+                      if (!confirm(`OS-Updates auf ${selectedIds.length} Gerät(en) installieren?`)) return;
+                      onToast(`Starte OS-Updates auf ${selectedIds.length} Gerät(en)…`);
+                      await Promise.allSettled(selectedIds.map((id) => api.installNodeUpdates(id)));
+                      onToast('OS-Updates abgeschlossen.');
+                      onRefreshNodes();
+                    }}
+                    className="m3-btn-tonal px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    OS-Updates
+                  </button>
                   <select
-                    defaultValue=""
+                    defaultValue="__placeholder__"
                     onChange={(e) => {
                       if (e.target.value !== '__placeholder__') {
-                        handleBulkAssignGroup(e.target.value);
+                        handleBulkAssignSite(e.target.value);
                         e.target.value = '__placeholder__';
                       }
                     }}
                     className="m3-input px-3 py-1.5 text-xs"
                   >
                     <option value="__placeholder__" disabled>
-                      Gruppe zuweisen…
+                      Standort zuweisen…
                     </option>
-                    <option value="">Ohne Gruppe</option>
-                    {groups.map((g) => (
-                      <option key={g.id} value={g.id}>
-                        {g.name}
+                    <option value="">Ohne Standort</option>
+                    {sites.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
                       </option>
                     ))}
                   </select>
@@ -731,7 +858,9 @@ export function DashboardView({
                   ? (tel.disk_used_bytes / tel.disk_total_bytes) * 100
                   : 0;
               const hist = nodeHistories[node.id];
-              const group = node.group_id ? groupMap.get(node.group_id) : null;
+              const siteObj = (node.site_id ?? node.group_id)
+                ? siteMap.get((node.site_id ?? node.group_id)!)
+                : null;
               const outdated =
                 node.status === 'online' &&
                 node.agent_version &&
@@ -760,6 +889,19 @@ export function DashboardView({
                           }}
                         />
                         <h3 className="font-bold text-base truncate">{node.hostname}</h3>
+                        {(node.host_details?.pending_updates_count ?? 0) > 0 && (
+                          <span
+                            className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full shrink-0 inline-flex items-center gap-1"
+                            style={{
+                              background: 'var(--md-warn-container)',
+                              color: 'var(--md-warn)',
+                            }}
+                            title={`${node.host_details?.pending_updates_count} OS-Updates verfügbar (${node.host_details?.package_manager ?? 'pkg'})`}
+                          >
+                            <Download className="w-2.5 h-2.5" />
+                            {node.host_details?.pending_updates_count}
+                          </span>
+                        )}
                         {outdated && (
                           <span
                             className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded-full shrink-0"
@@ -913,7 +1055,7 @@ export function DashboardView({
                   {/* Footer: Group + Tags + Quick-Actions */}
                   <div className="flex items-center justify-between gap-2 pt-0.5">
                     <div className="flex flex-wrap items-center gap-1 min-w-0">
-                      {group && (
+                      {siteObj && !activeSite && (
                         <span
                           className="text-[10px] font-semibold px-2 py-0.5 rounded-full inline-flex items-center gap-1"
                           style={{
@@ -921,8 +1063,8 @@ export function DashboardView({
                             color: 'var(--md-on-primary-container)',
                           }}
                         >
-                          {renderGroupIcon(group.icon, 'w-2.5 h-2.5')}
-                          {group.name}
+                          {renderSiteIcon(siteObj.icon, 'w-2.5 h-2.5')}
+                          {siteObj.name}
                         </span>
                       )}
                       {node.tags.slice(0, 2).map((tag) => (
@@ -952,9 +1094,9 @@ export function DashboardView({
 
                       {node.status === 'online' && user.role !== 'viewer' && (
                         <button
-                          onClick={() => onOpenNode(node.id, 'terminal')}
+                          onClick={() => onOpenDockedTerminal(node)}
                           className="m3-btn-filled p-1.5"
-                          title={t('node.openTerminal')}
+                          title="Terminal im Bottom-Drawer öffnen"
                         >
                           <Terminal className="w-3.5 h-3.5" />
                         </button>
@@ -1054,7 +1196,9 @@ export function DashboardView({
                       ? (tel.disk_used_bytes / tel.disk_total_bytes) * 100
                       : 0;
                   const hist = nodeHistories[node.id];
-                  const group = node.group_id ? groupMap.get(node.group_id) : null;
+                  const siteObj = (node.site_id ?? node.group_id)
+                ? siteMap.get((node.site_id ?? node.group_id)!)
+                : null;
 
                   return (
                     <tr
@@ -1075,7 +1219,7 @@ export function DashboardView({
                         >
                           <div className="font-bold font-sans text-xs flex items-center gap-1.5">
                             <span>{node.hostname}</span>
-                            {group && (
+                            {siteObj && !activeSite && (
                               <span
                                 className="text-[10px] font-semibold px-1.5 py-0.5 rounded-full"
                                 style={{
@@ -1083,7 +1227,7 @@ export function DashboardView({
                                   color: 'var(--md-on-primary-container)',
                                 }}
                               >
-                                {group.name}
+                                {siteObj.name}
                               </span>
                             )}
                           </div>
@@ -1212,13 +1356,13 @@ export function DashboardView({
               Audit Log
             </button>
           </div>
-          {audit.length === 0 ? (
+          {scopedAudit.length === 0 ? (
             <p className="text-xs" style={{ color: 'var(--md-on-surface-muted)' }}>
               {t('dash.noActivity')}
             </p>
           ) : (
             <div className="space-y-2">
-              {audit.slice(0, 5).map((log) => (
+              {scopedAudit.slice(0, 5).map((log) => (
                 <div
                   key={log.id}
                   className="px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-2 text-xs font-mono"

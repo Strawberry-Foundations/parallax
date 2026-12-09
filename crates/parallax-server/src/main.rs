@@ -1,10 +1,12 @@
 mod alerts;
 mod auth;
 mod db;
+mod netdev;
 mod ratelimit;
 mod recorder;
 mod retention;
 mod routes;
+mod scheduler;
 mod state;
 
 use std::net::SocketAddr;
@@ -81,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| format!("http://{}", args.bind));
 
     let pool = db::init_pool(&args.database_url).await?;
+    db::mark_all_nodes_offline(&pool).await?;
 
     let user_count = db::count_users(&pool).await?;
     if user_count == 0 {
@@ -117,6 +120,8 @@ async fn main() -> anyhow::Result<()> {
 
     let state = AppState::new(pool.clone(), public_url.clone(), args.recordings_dir, args.require_tls);
     alerts::spawn_alert_evaluator(state.clone());
+    netdev::spawn_network_device_poller(state.clone());
+    scheduler::spawn_cron_scheduler(state.clone());
     retention::spawn_retention_worker(pool, args.retention_days);
     let app = routes::router(state);
 

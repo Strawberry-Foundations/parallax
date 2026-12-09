@@ -1,7 +1,10 @@
+use std::collections::HashSet;
 use std::time::Duration;
 
-use parallax_core::{ControlMessage, ProcessInfo, SystemdUnitInfo};
-use sysinfo::{Pid, ProcessesToUpdate, Signal, System};
+use parallax_core::{
+    ControlMessage, DiskPartitionInfo, HostDetails, NetInterfaceInfo, ProcessInfo, SystemdUnitInfo,
+};
+use sysinfo::{Disks, Networks, Pid, ProcessesToUpdate, Signal, System};
 use tokio::process::Command;
 use uuid::Uuid;
 
@@ -277,5 +280,262 @@ pub async fn handle_power_action(request_id: Uuid, action: String) -> ControlMes
         request_id,
         success: true,
         message: format!("Power action '{action}' scheduled"),
+    }
+}
+
+/// Collect rich hardware, OS, disk partitions, network interfaces, and pending OS package updates.
+pub async fn collect_host_details() -> HostDetails {
+    let base = tokio::task::spawn_blocking(|| {
+        let mut sys = System::new_all();
+        sys.refresh_all();
+        let disks_obj = Disks::new_with_refreshed_list();
+        let networks_obj = Networks::new_with_refreshed_list();
+
+        let cpus = sys.cpus();
+        let cpu_brand = cpus
+            .first()
+            .map(|c| c.brand().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| std::env::consts::ARCH.to_string());
+        let cpu_freq_mhz = cpus.first().map(|c| c.frequency()).unwrap_or(0);
+        let cpu_threads = cpus.len();
+        let cpu_cores = sys.physical_core_count().unwrap_or(cpu_threads);
+        let kernel_version = System::kernel_version().unwrap_or_else(|| "unknown".to_string());
+        let os_pretty = System::long_os_version()
+            .or_else(System::name)
+            .unwrap_or_else(|| std::env::consts::OS.to_string());
+
+        let mut seen_mounts = HashSet::new();
+        let mut disks = Vec::new();
+        for d in disks_obj.list() {
+            let total = d.total_space();
+            if total == 0 {
+                continue;
+            }
+            let mount = d.mount_point().to_string_lossy().into_owned();
+            if !seen_mounts.insert(mount.clone()) {
+                continue;
+            }
+            disks.push(DiskPartitionInfo {
+                name: d.name().to_string_lossy().into_owned(),
+                mount_point: mount,
+                fs_type: d.file_system().to_string_lossy().into_owned(),
+                used_bytes: total.saturating_sub(d.available_space()),
+                total_bytes: total,
+            });
+        }
+        disks.sort_by(|a, b| a.mount_point.cmp(&b.mount_point));
+
+        let mut net_interfaces = Vec::new();
+        for (iface, data) in networks_obj.list() {
+            if iface == "lo" || iface.starts_with("lo0") {
+                continue;
+            }
+            let ips: Vec<String> = data
+                .ip_networks()
+                .iter()
+                .map(|n| n.addr.to_string())
+                .collect();
+            net_interfaces.push(NetInterfaceInfo {
+                name: iface.to_string(),
+                mac: data.mac_address().to_string(),
+                ips,
+            });
+        }
+        net_interfaces.sort_by(|a, b| a.name.cmp(&b.name));
+
+        HostDetails {
+            cpu_brand,
+            cpu_cores,
+            cpu_threads,
+            cpu_freq_mhz,
+            kernel_version,
+            os_pretty,
+            total_memory_bytes: sys.total_memory(),
+            total_swap_bytes: sys.total_swap(),
+            boot_time: System::boot_time(),
+            disks,
+            net_interfaces,
+            package_manager: None,
+            pending_updates_count: None,
+            pending_updates_sample: Vec::new(),
+        }
+    })
+    .await
+    .unwrap_or_default();
+
+    let (pkg_mgr, count, sample) = check_os_updates_impl().await;
+    HostDetails {
+        package_manager: pkg_mgr,
+        pending_updates_count: count,
+        pending_updates_sample: sample,
+        ..base
+    }
+}
+
+async fn check_os_updates_impl() -> (Option<String>, Option<u32>, Vec<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(out) = Command::new("winget")
+            .args(["upgrade", "--accept-source-agreements"])
+            .output()
+            .await
+        {
+            if out.status.success() {
+                let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|l| l.contains('.') && !l.starts_with('-') && !l.contains("Name "))
+                    .map(|l| l.trim().to_string())
+                    .collect();
+                let count = lines.len() as u32;
+                return (
+                    Some("winget".to_string()),
+                    Some(count),
+                    lines.into_iter().take(25).collect(),
+                );
+            }
+        }
+        return (None, None, Vec::new());
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        // 1. Arch / CachyOS / Manjaro: checkupdates (safe, no root needed) or pacman -Qu
+        if std::path::Path::new("/usr/bin/checkupdates").exists() {
+            if let Ok(out) = Command::new("checkupdates").output().await {
+                let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect();
+                let count = lines.len() as u32;
+                return (
+                    Some("pacman".to_string()),
+                    Some(count),
+                    lines.into_iter().take(25).collect(),
+                );
+            }
+        }
+        if std::path::Path::new("/usr/bin/pacman").exists() {
+            if let Ok(out) = Command::new("pacman").args(["-Qu"]).output().await {
+                let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect();
+                let count = lines.len() as u32;
+                return (
+                    Some("pacman".to_string()),
+                    Some(count),
+                    lines.into_iter().take(25).collect(),
+                );
+            }
+        }
+        // 2. Debian / Ubuntu / Raspberry Pi OS: apt list --upgradable
+        if std::path::Path::new("/usr/bin/apt").exists() {
+            if let Ok(out) = Command::new("apt")
+                .args(["list", "--upgradable"])
+                .env("LANG", "C")
+                .output()
+                .await
+            {
+                let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .filter(|l| l.contains('/') && !l.starts_with("Listing"))
+                    .map(|l| l.trim().to_string())
+                    .collect();
+                let count = lines.len() as u32;
+                return (
+                    Some("apt".to_string()),
+                    Some(count),
+                    lines.into_iter().take(25).collect(),
+                );
+            }
+        }
+        // 3. Fedora / RHEL / Rocky: dnf check-update
+        if std::path::Path::new("/usr/bin/dnf").exists() {
+            if let Ok(out) = Command::new("dnf").args(["check-update", "-q"]).output().await {
+                let lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty() && !l.starts_with("Last metadata"))
+                    .map(String::from)
+                    .collect();
+                let count = lines.len() as u32;
+                return (
+                    Some("dnf".to_string()),
+                    Some(count),
+                    lines.into_iter().take(25).collect(),
+                );
+            }
+        }
+        (None, None, Vec::new())
+    }
+}
+
+pub async fn run_os_updates(request_id: Uuid) -> ControlMessage {
+    #[cfg(target_os = "windows")]
+    let res = Command::new("winget")
+        .args([
+            "upgrade",
+            "--all",
+            "--silent",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ])
+        .output()
+        .await;
+
+    #[cfg(not(target_os = "windows"))]
+    let res = if std::path::Path::new("/usr/bin/pacman").exists() {
+        Command::new("pacman")
+            .args(["-Syu", "--noconfirm"])
+            .output()
+            .await
+    } else if std::path::Path::new("/usr/bin/apt-get").exists() {
+        Command::new("sh")
+            .args([
+                "-c",
+                "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y",
+            ])
+            .output()
+            .await
+    } else if std::path::Path::new("/usr/bin/dnf").exists() {
+        Command::new("dnf").args(["upgrade", "-y"]).output().await
+    } else {
+        return ControlMessage::ActionResult {
+            request_id,
+            success: false,
+            message: "No supported package manager (pacman/apt/dnf) found".to_string(),
+        };
+    };
+
+    match res {
+        Ok(out) if out.status.success() => ControlMessage::ActionResult {
+            request_id,
+            success: true,
+            message: "OS-Updates erfolgreich installiert".to_string(),
+        },
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            ControlMessage::ActionResult {
+                request_id,
+                success: false,
+                message: format!(
+                    "Update fehlgeschlagen (exit {:?}): {}",
+                    out.status.code(),
+                    detail.chars().take(220).collect::<String>()
+                ),
+            }
+        }
+        Err(err) => ControlMessage::ActionResult {
+            request_id,
+            success: false,
+            message: format!("Update-Befehl konnte nicht gestartet werden: {err}"),
+        },
     }
 }

@@ -7,10 +7,11 @@ import type { Role, TerminalSessionSummary } from '../types';
 
 interface RecordingsViewProps {
   userRole: Role;
+  siteId?: string | null;
   onToast: (msg: string) => void;
 }
 
-export function RecordingsView({ userRole, onToast }: RecordingsViewProps) {
+export function RecordingsView({ userRole, siteId, onToast }: RecordingsViewProps) {
   const { t } = useI18n();
   const [recordings, setRecordings] = useState<TerminalSessionSummary[]>([]);
   const [active, setActive] = useState<TerminalSessionSummary | null>(null);
@@ -20,7 +21,7 @@ export function RecordingsView({ userRole, onToast }: RecordingsViewProps) {
   async function refresh() {
     setLoading(true);
     try {
-      setRecordings(await api.listRecordings());
+      setRecordings(await api.listRecordings(siteId));
     } finally {
       setLoading(false);
     }
@@ -28,7 +29,8 @@ export function RecordingsView({ userRole, onToast }: RecordingsViewProps) {
 
   useEffect(() => {
     refresh();
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [siteId]);
 
   useEffect(() => {
     if (!active || !mountRef.current) return;

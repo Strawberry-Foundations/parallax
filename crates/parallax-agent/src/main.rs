@@ -1,3 +1,5 @@
+mod containers;
+mod discovery;
 mod files;
 mod log_buffer;
 mod pty;
@@ -29,7 +31,7 @@ use tracing::{debug, error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::log_buffer::LogRingBuffer;
-use crate::telemetry::{host_metadata, TelemetryCollector};
+use crate::telemetry::{detect_local_ip, host_metadata, TelemetryCollector};
 
 #[derive(Debug, Parser)]
 #[command(name = "parallax-agent", version, about = "Parallax Lightweight Node Daemon")]
@@ -207,6 +209,7 @@ async fn run_session(
         os_info,
         arch,
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
+        local_ip: detect_local_ip(),
     };
     if let Err(e) = write_control_message(&mut ctrl_write, &hello).await {
         return SessionExit::Error(anyhow!("failed to send AgentHello: {e}"));
@@ -233,11 +236,30 @@ async fn run_session(
 
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<ControlMessage>(64);
 
+    // Push initial rich hardware + OS patch details shortly after connecting
+    {
+        let tx = ctrl_tx.clone();
+        tokio::spawn(async move {
+            let details = system::collect_host_details().await;
+            let _ = tx.send(ControlMessage::HostDetailsUpdate(details)).await;
+        });
+    }
+
     let mut ticker = interval(Duration::from_secs(telemetry_interval_secs.max(1)));
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut details_ticker = interval(Duration::from_secs(900));
+    details_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    details_ticker.tick().await; // consume immediate tick
 
     loop {
         tokio::select! {
+            _ = details_ticker.tick() => {
+                let tx = ctrl_tx.clone();
+                tokio::spawn(async move {
+                    let details = system::collect_host_details().await;
+                    let _ = tx.send(ControlMessage::HostDetailsUpdate(details)).await;
+                });
+            }
             _ = ticker.tick() => {
                 let payload = collector.collect();
                 debug!(
@@ -318,6 +340,79 @@ async fn run_session(
                         let tx = ctrl_tx.clone();
                         tokio::spawn(async move {
                             let resp = system::handle_power_action(request_id, action).await;
+                            let _ = tx.send(resp).await;
+                        });
+                    }
+                    Ok(Some(ControlMessage::CheckOsUpdates { request_id })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let details = system::collect_host_details().await;
+                            let count = details.pending_updates_count.unwrap_or(0);
+                            let _ = tx.send(ControlMessage::HostDetailsUpdate(details)).await;
+                            let _ = tx
+                                .send(ControlMessage::ActionResult {
+                                    request_id,
+                                    success: true,
+                                    message: format!("{count} ausstehende Updates gefunden"),
+                                })
+                                .await;
+                        });
+                    }
+                    Ok(Some(ControlMessage::RunOsUpdates { request_id })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let resp = system::run_os_updates(request_id).await;
+                            let _ = tx.send(resp).await;
+                            let details = system::collect_host_details().await;
+                            let _ = tx.send(ControlMessage::HostDetailsUpdate(details)).await;
+                        });
+                    }
+                    Ok(Some(ControlMessage::FetchContainers { request_id })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let resp = containers::fetch_containers(request_id).await;
+                            let _ = tx.send(resp).await;
+                        });
+                    }
+                    Ok(Some(ControlMessage::ContainerAction {
+                        request_id,
+                        container_id,
+                        action,
+                    })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let resp = containers::handle_container_action(
+                                request_id,
+                                container_id,
+                                action,
+                            )
+                            .await;
+                            let _ = tx.send(resp).await;
+                        });
+                    }
+                    Ok(Some(ControlMessage::FetchContainerLogs {
+                        request_id,
+                        container_id,
+                        tail,
+                    })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let resp = containers::fetch_container_logs(
+                                request_id,
+                                container_id,
+                                tail.unwrap_or(150),
+                            )
+                            .await;
+                            let _ = tx.send(resp).await;
+                        });
+                    }
+                    Ok(Some(ControlMessage::ScanSubnet {
+                        request_id,
+                        subnet_cidr,
+                    })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let resp = discovery::scan_subnet(request_id, subnet_cidr).await;
                             let _ = tx.send(resp).await;
                         });
                     }

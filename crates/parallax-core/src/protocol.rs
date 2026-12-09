@@ -43,6 +43,8 @@ pub enum ControlMessage {
         os_info: String,
         arch: String,
         agent_version: String,
+        #[serde(default)]
+        local_ip: Option<String>,
     },
     /// Server acknowledgement of `AgentHello`.
     ServerWelcome {
@@ -132,6 +134,118 @@ pub enum ControlMessage {
         success: bool,
         message: String,
     },
+    /// Rich hardware, OS, disk, network interface, and patch status report pushed by agent.
+    HostDetailsUpdate(HostDetails),
+    /// Trigger an immediate OS package update check.
+    CheckOsUpdates {
+        request_id: Uuid,
+    },
+    /// Trigger non-interactive OS package upgrade on the host.
+    RunOsUpdates {
+        request_id: Uuid,
+    },
+    /// Request running & stopped Docker/Podman containers.
+    FetchContainers {
+        request_id: Uuid,
+    },
+    /// Response listing Docker/Podman containers.
+    ContainersList {
+        request_id: Uuid,
+        runtime: Option<String>,
+        containers: Vec<ContainerInfo>,
+    },
+    /// Start, stop, or restart a container.
+    ContainerAction {
+        request_id: Uuid,
+        container_id: String,
+        action: String,
+    },
+    /// Fetch recent logs of a container.
+    FetchContainerLogs {
+        request_id: Uuid,
+        container_id: String,
+        tail: Option<usize>,
+    },
+    /// Trigger a LAN subnet discovery scan from this agent.
+    ScanSubnet {
+        request_id: Uuid,
+        subnet_cidr: Option<String>,
+    },
+    /// Discovered LAN hosts from an agent subnet scan.
+    SubnetScanResult {
+        request_id: Uuid,
+        subnet: String,
+        hosts: Vec<DiscoveredHost>,
+    },
+}
+
+/// Partition / filesystem usage breakdown.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskPartitionInfo {
+    pub name: String,
+    pub mount_point: String,
+    pub fs_type: String,
+    pub used_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Network interface detail reported by the agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetInterfaceInfo {
+    pub name: String,
+    pub mac: String,
+    pub ips: Vec<String>,
+}
+
+/// Detailed hardware, OS, storage, network, and OS update metadata.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HostDetails {
+    pub cpu_brand: String,
+    pub cpu_cores: usize,
+    pub cpu_threads: usize,
+    pub cpu_freq_mhz: u64,
+    pub kernel_version: String,
+    pub os_pretty: String,
+    pub total_memory_bytes: u64,
+    pub total_swap_bytes: u64,
+    pub boot_time: u64,
+    #[serde(default)]
+    pub disks: Vec<DiskPartitionInfo>,
+    #[serde(default)]
+    pub net_interfaces: Vec<NetInterfaceInfo>,
+    #[serde(default)]
+    pub package_manager: Option<String>,
+    #[serde(default)]
+    pub pending_updates_count: Option<u32>,
+    #[serde(default)]
+    pub pending_updates_sample: Vec<String>,
+}
+
+/// Docker / Podman container summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContainerInfo {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    pub status: String,
+    pub ports: String,
+    #[serde(default)]
+    pub cpu_percent: String,
+    #[serde(default)]
+    pub mem_usage: String,
+    pub runtime: String,
+}
+
+/// Host discovered on the local LAN by an agent subnet scan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredHost {
+    pub ip: String,
+    pub mac: Option<String>,
+    pub vendor: Option<String>,
+    pub hostname: Option<String>,
+    pub latency_ms: Option<u32>,
+    pub open_ports: Vec<u16>,
 }
 
 /// Snapshot of a single OS process.
@@ -165,15 +279,31 @@ pub struct TunnelPreset {
     pub remote_port: u16,
 }
 
-/// Logical Site / Group for organizing nodes (e.g. "Serverschrank", "Mobile Geräte").
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NodeGroup {
+pub struct SiteSummary {
     pub id: Uuid,
     pub name: String,
-    pub description: String,
+    pub slug: String,
     pub icon: String,
-    pub color: String,
+    pub client_info: String,
+    pub subnet_cidr: String,
+    pub notes: String,
+    pub gateway_node_id: Option<Uuid>,
     pub created_at: String,
+    #[serde(default)]
+    pub total_nodes: usize,
+    #[serde(default)]
+    pub online_nodes: usize,
+    #[serde(default)]
+    pub avg_cpu: f32,
+    #[serde(default)]
+    pub firing_alerts: usize,
+    #[serde(default)]
+    pub total_network_devices: usize,
+    #[serde(default)]
+    pub online_network_devices: usize,
+    #[serde(default)]
+    pub health_score: u8,
 }
 
 /// System metrics collected periodically by `parallax-agent`.
@@ -271,11 +401,15 @@ pub struct NodeSummary {
     #[serde(default)]
     pub group_id: Option<Uuid>,
     #[serde(default)]
+    pub site_id: Option<Uuid>,
+    #[serde(default)]
     pub notes: String,
     #[serde(default)]
     pub tunnel_presets: Vec<TunnelPreset>,
     #[serde(default)]
     pub mac_address: Option<String>,
+    #[serde(default)]
+    pub host_details: Option<HostDetails>,
     pub telemetry: Option<TelemetryPayload>,
 }
 

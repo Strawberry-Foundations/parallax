@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use parallax_core::ControlMessage;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -77,6 +78,11 @@ pub fn spawn_alert_evaluator(state: AppState) {
 
             for rule in rules.into_iter().filter(|r| r.enabled) {
                 for node in &nodes {
+                    if let Some(rule_site) = rule.site_id {
+                        if node.site_id != Some(rule_site) {
+                            continue;
+                        }
+                    }
                     // Suppress alerts while node is in an active maintenance window.
                     if let Some(ref until) = node.maintenance_until {
                         if let Ok(dt) = DateTime::parse_from_rfc3339(until) {
@@ -180,12 +186,60 @@ pub fn spawn_alert_evaluator(state: AppState) {
                         }
                         last_fired.insert(key, now);
                         let title = format!("Parallax Alert: {}", rule.name);
-                        match send_webhook(&client, &rule, &title, &msg).await {
-                            Ok(()) => {
-                                info!(rule = %rule.name, node = %node.hostname, "alert webhook fired");
+                        if !rule.webhook_url.trim().is_empty() {
+                            match send_webhook(&client, &rule, &title, &msg).await {
+                                Ok(()) => {
+                                    info!(rule = %rule.name, node = %node.hostname, "alert webhook fired");
+                                }
+                                Err(err) => {
+                                    warn!(rule = %rule.name, node = %node.hostname, "alert webhook failed: {err}");
+                                }
                             }
-                            Err(err) => {
-                                warn!(rule = %rule.name, node = %node.hostname, "alert webhook failed: {err}");
+                        }
+
+                        // Auto-Remediation (Self-Healing): run linked script/command on online node
+                        if let Some(agent) = connected {
+                            let rem_cmd = rule
+                                .remediation_command
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from);
+                            if let Some(cmd) = rem_cmd {
+                                let run_id = Uuid::new_v4();
+                                let _ = db::insert_script_run(
+                                    &state.db,
+                                    run_id,
+                                    rule.remediation_script_id,
+                                    node.id,
+                                    &cmd,
+                                )
+                                .await;
+                                if agent
+                                    .control_tx
+                                    .send(ControlMessage::RunScript {
+                                        run_id,
+                                        command: cmd.clone(),
+                                    })
+                                    .await
+                                    .is_ok()
+                                {
+                                    info!(
+                                        rule = %rule.name,
+                                        node = %node.hostname,
+                                        "dispatched auto-remediation script"
+                                    );
+                                    db::write_audit_log(
+                                        &state.db,
+                                        None,
+                                        "auto-remediation",
+                                        "alert.remediate",
+                                        &node.hostname,
+                                        None,
+                                        &format!("rule={} cmd={}", rule.name, cmd),
+                                    )
+                                    .await;
+                                }
                             }
                         }
                     }

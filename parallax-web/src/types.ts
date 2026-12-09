@@ -41,12 +41,107 @@ export interface TunnelPreset {
   remote_port: number;
 }
 
+export interface SiteSummary {
+  id: string;
+  name: string;
+  slug: string;
+  icon: string;
+  client_info: string;
+  subnet_cidr: string;
+  notes: string;
+  gateway_node_id: string | null;
+  created_at: string;
+  total_nodes: number;
+  online_nodes: number;
+  avg_cpu: number;
+  firing_alerts: number;
+  total_network_devices: number;
+  online_network_devices: number;
+  health_score: number;
+}
+
 export interface NodeGroup {
   id: string;
   name: string;
   description: string;
   icon: string;
   color: string;
+  created_at: string;
+}
+
+export interface DiskPartitionInfo {
+  name: string;
+  mount_point: string;
+  fs_type: string;
+  used_bytes: number;
+  total_bytes: number;
+}
+
+export interface NetInterfaceInfo {
+  name: string;
+  mac: string;
+  ips: string[];
+}
+
+export interface HostDetails {
+  cpu_brand: string;
+  cpu_cores: number;
+  cpu_threads: number;
+  cpu_freq_mhz: number;
+  kernel_version: string;
+  os_pretty: string;
+  total_memory_bytes: number;
+  total_swap_bytes: number;
+  boot_time: number;
+  disks: DiskPartitionInfo[];
+  net_interfaces: NetInterfaceInfo[];
+  package_manager: string | null;
+  pending_updates_count: number | null;
+  pending_updates_sample: string[];
+}
+
+export interface ContainerInfo {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  ports: string;
+  cpu_percent: string;
+  mem_usage: string;
+  runtime: string;
+}
+
+export interface ContainersResponse {
+  runtime: string | null;
+  containers: ContainerInfo[];
+}
+
+export interface DiscoveredHost {
+  ip: string;
+  mac: string | null;
+  vendor: string | null;
+  hostname: string | null;
+  latency_ms: number | null;
+  open_ports: number[];
+}
+
+export interface SubnetScanResponse {
+  subnet: string;
+  hosts: DiscoveredHost[];
+}
+
+export interface ScheduledJobRecord {
+  id: string;
+  name: string;
+  cron_expr: string;
+  command: string;
+  script_id: string | null;
+  target_tags: string[];
+  target_node_ids: string[];
+  enabled: boolean;
+  last_run_at: string | null;
+  last_status: string | null;
   created_at: string;
 }
 
@@ -62,9 +157,11 @@ export interface NodeSummary {
   maintenance_until: string | null;
   agent_version?: string | null;
   group_id?: string | null;
+  site_id?: string | null;
   notes?: string;
   tunnel_presets?: TunnelPreset[];
   mac_address?: string | null;
+  host_details?: HostDetails | null;
   telemetry: TelemetryPayload | null;
 }
 
@@ -120,6 +217,57 @@ export interface ProcessesAndServicesResponse {
   systemd_available: boolean;
 }
 
+export interface NetworkPortInfo {
+  index: number;
+  name: string;
+  admin_up: boolean;
+  link_up: boolean;
+  speed_label: string;
+  rx_bytes: number;
+  tx_bytes: number;
+  rx_bps: number;
+  tx_bps: number;
+  rx_packets: number;
+  tx_packets: number;
+  rx_errors: number;
+  tx_errors: number;
+}
+
+export interface NetworkDeviceSnapshot {
+  online: boolean;
+  last_polled: string;
+  error: string | null;
+  sys_name: string | null;
+  sys_descr: string | null;
+  firmware: string | null;
+  mac_address: string | null;
+  uptime_secs: number | null;
+  cpu_percent: number | null;
+  memory_percent: number | null;
+  wlan_clients: number | null;
+  total_rx_bps: number;
+  total_tx_bps: number;
+  ports: NetworkPortInfo[];
+}
+
+export interface NetworkDeviceWithStatus {
+  id: string;
+  name: string;
+  device_type: 'snmp' | 'tplink_sg108e' | string;
+  host: string;
+  port: number;
+  group_id: string | null;
+  site_id?: string | null;
+  snmp_community: string;
+  username: string;
+  has_password: boolean;
+  notes: string;
+  created_at: string;
+  snapshot: NetworkDeviceSnapshot | null;
+  history_rx_bps: number[];
+  history_tx_bps: number[];
+}
+
 export interface TerminalSessionSummary {
   id: string;
   node_id: string;
@@ -165,6 +313,7 @@ export interface EnrollmentTokenRecord {
   max_uses: number;
   used_count: number;
   default_tags: string[];
+  site_id?: string | null;
 }
 
 export interface UserRecord {
@@ -216,6 +365,9 @@ export interface AlertRuleRecord {
   webhook_url: string;
   webhook_type: 'generic' | 'discord' | 'ntfy' | 'gotify' | string;
   enabled: boolean;
+  site_id?: string | null;
+  remediation_script_id?: string | null;
+  remediation_command?: string | null;
   created_at: string;
 }
 

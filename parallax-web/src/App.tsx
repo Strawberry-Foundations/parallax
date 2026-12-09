@@ -4,10 +4,12 @@ import {
   Bell,
   BellOff,
   BookOpen,
+  Box,
   ChevronRight,
   Cog,
   Copy,
   Cpu,
+  Download,
   DownloadCloud,
   FolderKanban,
   FolderOpen,
@@ -23,9 +25,11 @@ import {
   Plus,
   Power,
   RotateCw,
+  Router,
   Save,
   ScrollText,
   Search,
+  Settings,
   Shield,
   ShieldOff,
   Sparkles,
@@ -43,23 +47,28 @@ import { AgentLogsView } from './components/AgentLogsView';
 import { AlertsView } from './components/AlertsView';
 import { AuthScreen } from './components/AuthScreen';
 import { CommandPalette } from './components/CommandPalette';
+import { ContainersView } from './components/ContainersView';
 import {
   DashboardView,
   type DashboardGlobalSection,
   type DashboardNodeTab,
 } from './components/DashboardView';
+import { DockedDrawer, type DrawerSession } from './components/DockedDrawer';
 import { FilesView } from './components/FilesView';
-import { GroupsModal } from './components/GroupsModal';
+import { NetworkDevicesView } from './components/NetworkDevicesView';
 import { ProcessServiceView } from './components/ProcessServiceView';
 import { RecordingsView } from './components/RecordingsView';
 import { RingGauge } from './components/RingGauge';
 import { ScriptsView } from './components/ScriptsView';
+import { SiteEnrollModal } from './components/SiteEnrollModal';
+import { SiteSettingsView } from './components/SiteSettingsView';
 import { Sparkline } from './components/Sparkline';
 import { TerminalView } from './components/TerminalView';
 import { TunnelsView } from './components/TunnelsView';
 import { UpdatesView } from './components/UpdatesView';
 import { UsersRolesView } from './components/UsersRolesView';
 import { VncView } from './components/VncView';
+import { WorkspaceSwitcher } from './components/WorkspaceSwitcher';
 import { useI18n } from './i18n';
 import {
   AMBIENT_OPTIONS,
@@ -73,9 +82,10 @@ import type {
   ActiveTunnelInfo,
   AuthStatus,
   FiringAlert,
-  NodeGroup,
+  NetworkDeviceWithStatus,
   NodeSparklineSeries,
   NodeSummary,
+  SiteSummary,
   TelemetryPayload,
   TunnelPreset,
 } from './types';
@@ -87,18 +97,57 @@ type AppRoute =
   | { kind: 'global'; section: GlobalSection }
   | { kind: 'node'; nodeId: string; tab: NodeTab };
 
+function sectionToUrlSlug(section: GlobalSection): string {
+  if (section === 'dashboard') return 'overview';
+  if (section === 'site-settings') return 'settings';
+  return section;
+}
+
+function urlSlugToSection(slug?: string): GlobalSection {
+  switch (slug) {
+    case 'netdev':
+    case 'alerts':
+    case 'tunnels':
+    case 'updates':
+    case 'scripts':
+    case 'replays':
+    case 'users':
+    case 'security':
+      return slug;
+    case 'settings':
+      return 'site-settings';
+    default:
+      return 'dashboard';
+  }
+}
+
+function parseInitialPath(): { siteSlug: string | null; section: GlobalSection } {
+  const m = window.location.pathname.match(/^\/sites\/([^/]+)(?:\/([^/]+))?/);
+  if (m) {
+    return {
+      siteSlug: decodeURIComponent(m[1]),
+      section: urlSlugToSection(m[2]),
+    };
+  }
+  return { siteSlug: null, section: 'dashboard' };
+}
+
 export default function App() {
   const { locale, setLocale, t } = useI18n();
   const [theme, setTheme] = useState<ThemeMode>(loadInitialTheme);
   const [ambient, setAmbient] = useState<AmbientColor>(loadInitialAmbient);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
 
+  const initialPath = useMemo(() => parseInitialPath(), []);
   const [auth, setAuth] = useState<AuthStatus | null>(null);
-  const [route, setRoute] = useState<AppRoute>({ kind: 'global', section: 'dashboard' });
+  const [route, setRoute] = useState<AppRoute>({ kind: 'global', section: initialPath.section });
   const [nodes, setNodes] = useState<NodeSummary[]>([]);
-  const [groups, setGroups] = useState<NodeGroup[]>([]);
-  const [selectedGroupId, setSelectedGroupId] = useState<string>('all');
-  const [groupsModalOpen, setGroupsModalOpen] = useState(false);
+  const [networkDevices, setNetworkDevices] = useState<NetworkDeviceWithStatus[]>([]);
+  const [sites, setSites] = useState<SiteSummary[]>([]);
+  const [activeSiteId, setActiveSiteId] = useState<string | null>(null);
+  const [pendingSiteSlug, setPendingSiteSlug] = useState<string | null>(initialPath.siteSlug);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [enrollModalOpen, setEnrollModalOpen] = useState(false);
   const [nodeHistories, setNodeHistories] = useState<Record<string, NodeSparklineSeries>>({});
   const [activeTunnels, setActiveTunnels] = useState<ActiveTunnelInfo[]>([]);
   const [firingAlerts, setFiringAlerts] = useState<FiringAlert[]>([]);
@@ -114,6 +163,42 @@ export default function App() {
   const [tagDraft, setTagDraft] = useState('');
   const [notesDraft, setNotesDraft] = useState('');
   const [wolMac, setWolMac] = useState('');
+  const [drawerSessions, setDrawerSessions] = useState<DrawerSession[]>([]);
+  const [drawerActiveId, setDrawerActiveId] = useState<string | null>(null);
+  const [drawerSecondaryId, setDrawerSecondaryId] = useState<string | null>(null);
+  const [drawerCollapsed, setDrawerCollapsed] = useState(false);
+  const [updatingOs, setUpdatingOs] = useState(false);
+
+  function openInDockedDrawer(
+    node: NodeSummary,
+    kind: 'terminal' | 'logs' = 'terminal',
+    initialCommand?: string
+  ) {
+    const id = `${node.id}-${kind}-${Date.now()}`;
+    const session: DrawerSession = {
+      id,
+      nodeId: node.id,
+      hostname: node.hostname,
+      kind,
+      initialCommand,
+    };
+    setDrawerSessions((prev) => [...prev, session]);
+    setDrawerActiveId(id);
+    setDrawerCollapsed(false);
+  }
+
+  function closeDrawerSession(id: string) {
+    setDrawerSessions((prev) => {
+      const next = prev.filter((s) => s.id !== id);
+      if (drawerActiveId === id) {
+        setDrawerActiveId(next[next.length - 1]?.id ?? null);
+      }
+      if (drawerSecondaryId === id) {
+        setDrawerSecondaryId(null);
+      }
+      return next;
+    });
+  }
 
   useEffect(() => {
     applyTheme(theme, ambient);
@@ -143,29 +228,74 @@ export default function App() {
         e.preventDefault();
         setCmdkOpen((o) => !o);
       }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setSwitcherOpen((o) => !o);
+      }
       if (e.key === 'Escape') {
         setCmdkOpen(false);
         setThemeMenuOpen(false);
+        setSwitcherOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  // Resolve initial /sites/:slug URL once sites list is loaded
+  useEffect(() => {
+    if (!pendingSiteSlug || sites.length === 0) return;
+    const match = sites.find((s) => s.slug === pendingSiteSlug);
+    if (match) {
+      setActiveSiteId(match.id);
+    }
+    setPendingSiteSlug(null);
+  }, [pendingSiteSlug, sites]);
+
+  // Browser back/forward navigation support
+  useEffect(() => {
+    const onPopState = () => {
+      const parsed = parseInitialPath();
+      if (parsed.siteSlug) {
+        const match = sites.find((s) => s.slug === parsed.siteSlug);
+        setActiveSiteId(match ? match.id : null);
+        setRoute({ kind: 'global', section: match ? parsed.section : 'dashboard' });
+      } else {
+        setActiveSiteId(null);
+        setRoute({ kind: 'global', section: 'dashboard' });
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [sites]);
+
+  function pushUrl(site: SiteSummary | null, nextRoute: AppRoute) {
+    const targetPath = site
+      ? nextRoute.kind === 'global'
+        ? `/sites/${encodeURIComponent(site.slug)}/${sectionToUrlSlug(nextRoute.section)}`
+        : `/sites/${encodeURIComponent(site.slug)}/nodes/${nextRoute.nodeId}`
+      : '/';
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+    }
+  }
+
   async function refreshNodesAndMeta() {
     try {
-      const [list, hist, grps, tuns, firing] = await Promise.all([
+      const [list, hist, siteList, tuns, firing, netdevs] = await Promise.all([
         api.listNodes(),
         api.allNodesHistory(),
-        api.listGroups(),
+        api.listSites(),
         api.listActiveTunnels(),
         api.listFiringAlerts(),
+        api.listNetworkDevices(),
       ]);
       setNodes(list);
       setNodeHistories(hist);
-      setGroups(grps);
+      setSites(siteList);
       setActiveTunnels(tuns);
       setFiringAlerts(firing);
+      setNetworkDevices(netdevs);
     } catch {
       // ignore transient polling error
     }
@@ -177,24 +307,27 @@ export default function App() {
 
     async function pollAll() {
       try {
-        const [list, hist, tuns, firing] = await Promise.all([
+        const [list, hist, siteList, tuns, firing, netdevs] = await Promise.all([
           api.listNodes(),
           api.allNodesHistory(),
+          api.listSites(),
           api.listActiveTunnels(),
           api.listFiringAlerts(),
+          api.listNetworkDevices(),
         ]);
         if (active) {
           setNodes(list);
           setNodeHistories(hist);
+          setSites(siteList);
           setActiveTunnels(tuns);
           setFiringAlerts(firing);
+          setNetworkDevices(netdevs);
         }
       } catch {
         // ignore transient polling error
       }
     }
 
-    api.listGroups().then((g) => active && setGroups(g)).catch(() => {});
     pollAll();
     const id = window.setInterval(pollAll, 2500);
     return () => {
@@ -240,13 +373,48 @@ export default function App() {
     setWolMac(activeNode?.mac_address ?? '');
   }, [activeNode?.id]);
 
+  const activeSite = useMemo(
+    () => (activeSiteId ? sites.find((s) => s.id === activeSiteId) ?? null : null),
+    [sites, activeSiteId]
+  );
+
+  const scopedNodes = useMemo(
+    () =>
+      activeSite
+        ? nodes.filter((n) => (n.site_id ?? n.group_id) === activeSite.id)
+        : nodes,
+    [nodes, activeSite]
+  );
+
+  const scopedNodeIds = useMemo(() => new Set(scopedNodes.map((n) => n.id)), [scopedNodes]);
+
+  const scopedNetDevs = useMemo(
+    () =>
+      activeSite
+        ? networkDevices.filter((d) => (d.site_id ?? d.group_id) === activeSite.id)
+        : networkDevices,
+    [networkDevices, activeSite]
+  );
+
+  const scopedTunnels = useMemo(
+    () =>
+      activeSite
+        ? activeTunnels.filter((t) => scopedNodeIds.has(t.node_id))
+        : activeTunnels,
+    [activeTunnels, activeSite, scopedNodeIds]
+  );
+
+  const scopedFiringAlerts = useMemo(
+    () =>
+      activeSite
+        ? firingAlerts.filter((a) => scopedNodeIds.has(a.node_id))
+        : firingAlerts,
+    [firingAlerts, activeSite, scopedNodeIds]
+  );
+
   const filteredNodes = useMemo(() => {
     const q = search.toLowerCase();
-    return nodes.filter((n) => {
-      if (selectedGroupId === 'ungrouped' && n.group_id) return false;
-      if (selectedGroupId !== 'all' && selectedGroupId !== 'ungrouped' && n.group_id !== selectedGroupId) {
-        return false;
-      }
+    return scopedNodes.filter((n) => {
       if (statusFilter !== 'all' && n.status !== statusFilter) return false;
       if (!q) return true;
       return (
@@ -255,7 +423,7 @@ export default function App() {
         n.tags.some((tag) => tag.toLowerCase().includes(q))
       );
     });
-  }, [nodes, search, statusFilter, selectedGroupId]);
+  }, [scopedNodes, search, statusFilter]);
 
   if (!auth) {
     return (
@@ -284,18 +452,33 @@ export default function App() {
   const user = auth.user;
   const serverVersion = auth.server_version || '0.1.0';
   const publicUrl = auth.public_url || location.origin;
-  const onlineCount = nodes.filter((n) => n.status === 'online').length;
-  const outdatedAgentCount = nodes.filter(
+  const totalOnlineCount = nodes.filter((n) => n.status === 'online').length;
+  const outdatedAgentCount = scopedNodes.filter(
     (n) => n.status === 'online' && n.agent_version && n.agent_version !== serverVersion
   ).length;
 
+  function selectSite(site: SiteSummary | null) {
+    setActiveSiteId(site?.id ?? null);
+    const nextSection: GlobalSection =
+      route.kind === 'global' && (site || route.section !== 'site-settings')
+        ? route.section
+        : 'dashboard';
+    const nextRoute: AppRoute = { kind: 'global', section: nextSection };
+    setRoute(nextRoute);
+    pushUrl(site, nextRoute);
+  }
+
   function openNode(nodeId: string, tab: NodeTab = 'overview') {
-    setRoute({ kind: 'node', nodeId, tab });
+    const nextRoute: AppRoute = { kind: 'node', nodeId, tab };
+    setRoute(nextRoute);
+    pushUrl(activeSite, nextRoute);
   }
 
   function openGlobal(section: GlobalSection) {
     if (section !== 'scripts') setBulkScriptPreselect(undefined);
-    setRoute({ kind: 'global', section });
+    const nextRoute: AppRoute = { kind: 'global', section };
+    setRoute(nextRoute);
+    pushUrl(activeSite, nextRoute);
   }
 
   function copyTunnel(localPort: number | string, remotePort: number | string, remoteHost = '127.0.0.1') {
@@ -399,17 +582,24 @@ export default function App() {
   }[] = [
     { id: 'dashboard', label: t('nav.dashboard'), icon: LayoutDashboard },
     {
+      id: 'netdev',
+      label: t('nav.netdev'),
+      icon: Router,
+      badge: scopedNetDevs.length,
+      badgeTone: 'primary',
+    },
+    {
       id: 'alerts',
       label: t('nav.alerts'),
       icon: Bell,
-      badge: firingAlerts.length,
+      badge: scopedFiringAlerts.length,
       badgeTone: 'danger',
     },
     {
       id: 'tunnels',
       label: t('nav.tunnels'),
       icon: Network,
-      badge: activeTunnels.length,
+      badge: scopedTunnels.length,
       badgeTone: 'primary',
     },
     {
@@ -421,6 +611,9 @@ export default function App() {
     },
     { id: 'scripts', label: t('nav.scripts'), icon: Wrench },
     { id: 'replays', label: t('nav.replays'), icon: History },
+    ...(activeSite
+      ? [{ id: 'site-settings' as GlobalSection, label: 'Standort-Settings', icon: Settings }]
+      : []),
     { id: 'users', label: t('nav.users'), icon: Users },
     { id: 'security', label: t('nav.security'), icon: Shield },
   ];
@@ -429,6 +622,7 @@ export default function App() {
     { id: 'overview', label: t('nav.nodeOverview'), icon: Activity },
     { id: 'terminal', label: t('nav.nodeTerminal'), icon: Terminal },
     { id: 'processes', label: t('nav.nodeProcesses'), icon: Cog },
+    { id: 'containers', label: 'Container', icon: Box },
     { id: 'files', label: t('nav.nodeFiles'), icon: FolderOpen },
     { id: 'vnc', label: 'Desktop (VNC)', icon: Monitor },
     { id: 'logs', label: 'Logs', icon: ScrollText },
@@ -455,32 +649,22 @@ export default function App() {
           boxShadow: 'var(--md-elev-1)',
         }}
       >
-        {/* Brand Header */}
-        <button
-          onClick={() => openGlobal('dashboard')}
-          className="px-4 pt-4 pb-3 flex items-center justify-between text-left cursor-pointer"
-        >
-          <div className="flex items-center gap-2.5">
-            <div
-              className="w-9 h-9 rounded-2xl flex items-center justify-center shadow-sm"
-              style={{
-                background: 'var(--md-primary-container)',
-                color: 'var(--md-on-primary-container)',
-              }}
-            >
-              <Sparkles className="w-4 h-4" />
-            </div>
-            <div>
-              <div className="text-sm font-bold tracking-tight leading-none">Parallax</div>
-              <div
-                className="text-[11px] font-mono mt-1"
-                style={{ color: 'var(--md-on-surface-muted)' }}
-              >
-                {onlineCount}/{nodes.length} {t('nav.onlineCount')}
-              </div>
-            </div>
-          </div>
-        </button>
+        {/* Workspace / Customer Tenant Switcher (Cmd/Ctrl + J) */}
+        <WorkspaceSwitcher
+          sites={sites}
+          activeSite={activeSite}
+          open={switcherOpen}
+          onOpenChange={setSwitcherOpen}
+          totalOnlineNodes={totalOnlineCount}
+          totalNodes={nodes.length}
+          userRole={user.role}
+          onSelectSite={selectSite}
+          onSiteCreated={(created) => {
+            refreshNodesAndMeta();
+            selectSite(created);
+          }}
+          onToast={showToast}
+        />
 
         {/* Section 1: Global Control Plane Navigation */}
         <div className="px-2.5 pb-3 space-y-1">
@@ -542,13 +726,17 @@ export default function App() {
               className="text-[10px] font-bold uppercase tracking-wider"
               style={{ color: 'var(--md-on-surface-muted)' }}
             >
-              {t('nav.fleet')} ({nodes.length})
+              {t('nav.fleet')} ({scopedNodes.length})
             </span>
             {user.role === 'admin' && (
               <button
-                onClick={() => openGlobal('security')}
+                onClick={() => (activeSite ? setEnrollModalOpen(true) : openGlobal('security'))}
                 className="m3-btn-tonal w-6 h-6 inline-flex items-center justify-center"
-                title={t('dash.addNode')}
+                title={
+                  activeSite
+                    ? `Gerät zu „${activeSite.name}“ hinzufügen`
+                    : t('dash.addNode')
+                }
               >
                 <Plus className="w-3.5 h-3.5" />
               </button>
@@ -709,7 +897,7 @@ export default function App() {
                   onClick={() => openGlobal('dashboard')}
                   className="opacity-60 hover:opacity-100 cursor-pointer"
                 >
-                  Parallax
+                  {activeSite ? activeSite.name : 'Parallax'}
                 </button>
                 <ChevronRight className="w-3.5 h-3.5 opacity-40" />
                 <span>{currentGlobalTitle}</span>
@@ -861,21 +1049,37 @@ export default function App() {
           {route.kind === 'global' && route.section === 'dashboard' && (
             <DashboardView
               user={user}
-              nodes={nodes}
-              groups={groups}
-              selectedGroupId={selectedGroupId}
-              onSelectGroup={setSelectedGroupId}
-              onOpenGroupsModal={() => setGroupsModalOpen(true)}
+              nodes={scopedNodes}
+              sites={sites}
+              activeSite={activeSite}
+              onSelectSite={selectSite}
+              onOpenEnrollModal={() => setEnrollModalOpen(true)}
+              onOpenSiteSettings={() => openGlobal('site-settings')}
               nodeHistories={nodeHistories}
               serverVersion={serverVersion}
               publicUrl={publicUrl}
               onOpenNode={openNode}
+              onOpenDockedTerminal={(n) => openInDockedDrawer(n, 'terminal')}
               onNavigateGlobal={openGlobal}
               onBulkRunScripts={(ids) => {
                 setBulkScriptPreselect(ids);
-                setRoute({ kind: 'global', section: 'scripts' });
+                openGlobal('scripts');
               }}
               onRefreshNodes={refreshNodesAndMeta}
+              onToast={showToast}
+            />
+          )}
+
+          {route.kind === 'global' && route.section === 'netdev' && (
+            <NetworkDevicesView
+              devices={scopedNetDevs}
+              nodes={scopedNodes}
+              activeTunnels={scopedTunnels}
+              sites={sites}
+              activeSite={activeSite}
+              userRole={user.role}
+              onSelectNode={(id) => openNode(id, 'overview')}
+              onRefresh={refreshNodesAndMeta}
               onToast={showToast}
             />
           )}
@@ -883,7 +1087,8 @@ export default function App() {
           {route.kind === 'global' && route.section === 'alerts' && (
             <AlertsView
               userRole={user.role}
-              firingAlerts={firingAlerts}
+              firingAlerts={scopedFiringAlerts}
+              activeSite={activeSite}
               onOpenNode={(id) => openNode(id, 'overview')}
               onToast={showToast}
             />
@@ -891,8 +1096,8 @@ export default function App() {
 
           {route.kind === 'global' && route.section === 'tunnels' && (
             <TunnelsView
-              tunnels={activeTunnels}
-              nodes={nodes}
+              tunnels={scopedTunnels}
+              nodes={scopedNodes}
               userRole={user.role}
               publicUrl={publicUrl}
               onRefresh={refreshNodesAndMeta}
@@ -902,7 +1107,7 @@ export default function App() {
 
           {route.kind === 'global' && route.section === 'updates' && (
             <UpdatesView
-              nodes={nodes}
+              nodes={scopedNodes}
               serverVersion={serverVersion}
               userRole={user.role}
               onToast={showToast}
@@ -911,7 +1116,7 @@ export default function App() {
 
           {route.kind === 'global' && route.section === 'scripts' && (
             <ScriptsView
-              nodes={nodes}
+              nodes={scopedNodes}
               userRole={user.role}
               initialSelectedIds={bulkScriptPreselect}
               onToast={showToast}
@@ -919,7 +1124,25 @@ export default function App() {
           )}
 
           {route.kind === 'global' && route.section === 'replays' && (
-            <RecordingsView userRole={user.role} onToast={showToast} />
+            <RecordingsView
+              userRole={user.role}
+              siteId={activeSite?.id ?? null}
+              onToast={showToast}
+            />
+          )}
+
+          {route.kind === 'global' && route.section === 'site-settings' && activeSite && (
+            <SiteSettingsView
+              site={activeSite}
+              siteNodes={scopedNodes}
+              userRole={user.role}
+              onSaved={refreshNodesAndMeta}
+              onDeleted={() => {
+                refreshNodesAndMeta();
+                selectSite(null);
+              }}
+              onToast={showToast}
+            />
           )}
 
           {route.kind === 'global' && route.section === 'users' && (
@@ -986,9 +1209,10 @@ export default function App() {
 
                 <div className="flex items-center gap-2">
                   <button
-                    onClick={() => openNode(activeNode.id, 'terminal')}
+                    onClick={() => openInDockedDrawer(activeNode, 'terminal')}
                     disabled={activeNode.status !== 'online' || user.role === 'viewer'}
                     className="m3-btn-filled px-5 py-2.5 text-xs inline-flex items-center gap-2"
+                    title="Terminal im globalen Bottom-Drawer öffnen"
                   >
                     <Terminal className="w-4 h-4" />
                     {t('node.openTerminal')}
@@ -1235,6 +1459,210 @@ export default function App() {
                 </div>
               </div>
 
+              {/* Hardware, OS Details & Patch Management */}
+              {activeNode.host_details && (
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                  {/* Hardware & OS Specs */}
+                  <div className="lg:col-span-2 m3-card p-5 space-y-4">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="text-sm font-bold flex items-center gap-2">
+                        <Cpu className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+                        Hardware & Betriebssystem
+                      </div>
+                      <span className="text-[11px] font-mono" style={{ color: 'var(--md-on-surface-muted)' }}>
+                        Kernel {activeNode.host_details.kernel_version}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
+                      <div className="p-3 rounded-2xl" style={{ background: 'var(--md-surface-low)' }}>
+                        <div className="text-[10px] opacity-65">CPU</div>
+                        <div className="font-semibold truncate mt-0.5" title={activeNode.host_details.cpu_brand}>
+                          {activeNode.host_details.cpu_brand}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-2xl" style={{ background: 'var(--md-surface-low)' }}>
+                        <div className="text-[10px] opacity-65">Kerne / Threads</div>
+                        <div className="font-semibold mt-0.5">
+                          {activeNode.host_details.cpu_cores}C / {activeNode.host_details.cpu_threads}T
+                          {activeNode.host_details.cpu_freq_mhz > 0
+                            ? ` · ${(activeNode.host_details.cpu_freq_mhz / 1000).toFixed(2)} GHz`
+                            : ''}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-2xl" style={{ background: 'var(--md-surface-low)' }}>
+                        <div className="text-[10px] opacity-65">RAM / Swap</div>
+                        <div className="font-semibold mt-0.5">
+                          {formatBytes(activeNode.host_details.total_memory_bytes)} /{' '}
+                          {formatBytes(activeNode.host_details.total_swap_bytes)}
+                        </div>
+                      </div>
+                      <div className="p-3 rounded-2xl" style={{ background: 'var(--md-surface-low)' }}>
+                        <div className="text-[10px] opacity-65">Betriebssystem</div>
+                        <div className="font-semibold truncate mt-0.5" title={activeNode.host_details.os_pretty}>
+                          {activeNode.host_details.os_pretty}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Disk Partitions */}
+                    {activeNode.host_details.disks.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] font-bold uppercase tracking-wider opacity-65">
+                          Partitionen & Dateisysteme
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {activeNode.host_details.disks.slice(0, 6).map((d) => {
+                            const pct = d.total_bytes > 0 ? (d.used_bytes / d.total_bytes) * 100 : 0;
+                            return (
+                              <div
+                                key={d.mount_point}
+                                className="p-2.5 rounded-xl text-[11px] font-mono space-y-1"
+                                style={{ background: 'var(--md-surface-low)' }}
+                              >
+                                <div className="flex justify-between gap-2">
+                                  <span className="font-semibold truncate">
+                                    {d.mount_point} <span className="opacity-60">({d.fs_type})</span>
+                                  </span>
+                                  <span className="shrink-0">
+                                    {formatBytes(d.used_bytes)} / {formatBytes(d.total_bytes)}
+                                  </span>
+                                </div>
+                                <div
+                                  className="w-full h-1.5 rounded-full overflow-hidden"
+                                  style={{ background: 'var(--md-surface-container)' }}
+                                >
+                                  <div
+                                    className="h-full rounded-full"
+                                    style={{
+                                      width: `${Math.min(100, pct)}%`,
+                                      background: pct >= 90 ? 'var(--md-offline)' : 'var(--md-primary)',
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Network Interfaces */}
+                    {activeNode.host_details.net_interfaces.length > 0 && (
+                      <div className="flex flex-wrap gap-2 pt-1">
+                        {activeNode.host_details.net_interfaces.slice(0, 6).map((iface) => (
+                          <span
+                            key={iface.name}
+                            className="text-[10px] font-mono px-2.5 py-1 rounded-full"
+                            style={{
+                              background: 'var(--md-surface-container)',
+                              color: 'var(--md-on-surface-variant)',
+                            }}
+                          >
+                            <strong>{iface.name}</strong>
+                            {iface.ips.length > 0 ? ` · ${iface.ips[0]}` : ''}
+                            {iface.mac ? ` · ${iface.mac}` : ''}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Patch Status & OS Updates */}
+                  <div className="m3-card p-5 flex flex-col justify-between gap-3">
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-sm font-bold flex items-center gap-2">
+                          <Download className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
+                          System-Updates
+                        </div>
+                        {activeNode.host_details.package_manager && (
+                          <span
+                            className="text-[10px] font-mono uppercase px-2 py-0.5 rounded-full"
+                            style={{
+                              background: 'var(--md-surface-container)',
+                              color: 'var(--md-on-surface-variant)',
+                            }}
+                          >
+                            {activeNode.host_details.package_manager}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="text-2xl m3-display font-mono">
+                        {activeNode.host_details.pending_updates_count != null
+                          ? activeNode.host_details.pending_updates_count === 0
+                            ? 'Aktuell'
+                            : `${activeNode.host_details.pending_updates_count} verfügbar`
+                          : 'Unbekannt'}
+                      </div>
+
+                      {activeNode.host_details.pending_updates_sample.length > 0 && (
+                        <div
+                          className="max-h-28 overflow-y-auto rounded-xl p-2.5 text-[10px] font-mono space-y-0.5"
+                          style={{
+                            background: 'var(--md-surface-low)',
+                            color: 'var(--md-on-surface-variant)',
+                          }}
+                        >
+                          {activeNode.host_details.pending_updates_sample.map((pkg) => (
+                            <div key={pkg} className="truncate">
+                              {pkg}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      {user.role !== 'viewer' && (
+                        <button
+                          disabled={activeNode.status !== 'online' || updatingOs}
+                          onClick={async () => {
+                            setUpdatingOs(true);
+                            try {
+                              const res = await api.checkNodeUpdates(activeNode.id);
+                              showToast(res.message);
+                              refreshNodesAndMeta();
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : 'Prüfung fehlgeschlagen');
+                            } finally {
+                              setUpdatingOs(false);
+                            }
+                          }}
+                          className="m3-btn-tonal px-3 py-1.5 text-xs"
+                        >
+                          Prüfen
+                        </button>
+                      )}
+                      {user.role === 'admin' && (
+                        <button
+                          disabled={activeNode.status !== 'online' || updatingOs}
+                          onClick={async () => {
+                            if (!confirm(`Alle verfügbaren OS-Updates auf „${activeNode.hostname}“ installieren?`)) return;
+                            setUpdatingOs(true);
+                            showToast(`OS-Updates auf ${activeNode.hostname} gestartet…`);
+                            try {
+                              const res = await api.installNodeUpdates(activeNode.id);
+                              showToast(res.message);
+                              refreshNodesAndMeta();
+                            } catch (err) {
+                              showToast(err instanceof Error ? err.message : 'Update fehlgeschlagen');
+                            } finally {
+                              setUpdatingOs(false);
+                            }
+                          }}
+                          className="m3-btn-filled px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          Updates installieren
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {/* Saved Tunnel Presets, Group/Tags & Runbook Notes */}
               <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
                 <div className="lg:col-span-2 space-y-4">
@@ -1382,38 +1810,38 @@ export default function App() {
 
                 {/* Right Column: Group/Site, Tags, WoL */}
                 <div className="m3-card p-5 space-y-4 h-fit">
-                  {/* Site / Group Assignment */}
+                  {/* Site / Customer Workspace Assignment */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-2 text-sm font-bold tracking-tight">
                         <FolderKanban className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
-                        Gruppe / Standort
+                        Standort / Kunde
                       </div>
                       {user.role === 'admin' && (
                         <button
-                          onClick={() => setGroupsModalOpen(true)}
+                          onClick={() => setSwitcherOpen(true)}
                           className="text-[11px] font-semibold cursor-pointer hover:underline"
                           style={{ color: 'var(--md-primary)' }}
                         >
-                          Verwalten
+                          Wechseln
                         </button>
                       )}
                     </div>
                     <select
-                      value={activeNode.group_id ?? ''}
+                      value={activeNode.site_id ?? activeNode.group_id ?? ''}
                       disabled={user.role !== 'admin'}
                       onChange={async (e) => {
-                        const gid = e.target.value || null;
-                        await api.updateNode(activeNode.id, { group_id: gid });
-                        showToast('Gruppe aktualisiert.');
+                        const sid = e.target.value || null;
+                        await api.updateNode(activeNode.id, { site_id: sid });
+                        showToast('Standort aktualisiert.');
                         refreshNodesAndMeta();
                       }}
                       className="m3-input w-full px-3.5 py-2 text-xs disabled:opacity-60"
                     >
-                      <option value="">Ohne Gruppe</option>
-                      {groups.map((g) => (
-                        <option key={g.id} value={g.id}>
-                          {g.name}
+                      <option value="">Ohne Standort</option>
+                      {sites.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.name}
                         </option>
                       ))}
                     </select>
@@ -1502,6 +1930,15 @@ export default function App() {
             <ProcessServiceView node={activeNode} userRole={user.role} onToast={showToast} />
           )}
 
+          {route.kind === 'node' && route.tab === 'containers' && (
+            <ContainersView
+              node={activeNode}
+              userRole={user.role}
+              onExecInDrawer={(n, cmd) => openInDockedDrawer(n, 'terminal', cmd)}
+              onToast={showToast}
+            />
+          )}
+
           {route.kind === 'node' && route.tab === 'files' && (
             <FilesView node={activeNode} userRole={user.role} onToast={showToast} />
           )}
@@ -1514,33 +1951,59 @@ export default function App() {
             <AgentLogsView node={activeNode} onToast={showToast} />
           )}
         </main>
+
+        <DockedDrawer
+          sessions={drawerSessions}
+          activeId={drawerActiveId}
+          secondaryId={drawerSecondaryId}
+          collapsed={drawerCollapsed}
+          nodes={nodes}
+          theme={theme}
+          onSelectActive={setDrawerActiveId}
+          onSelectSecondary={setDrawerSecondaryId}
+          onAddSession={(n, kind) => openInDockedDrawer(n, kind)}
+          onCloseSession={closeDrawerSession}
+          onToggleCollapse={() => setDrawerCollapsed((c) => !c)}
+          onCloseAll={() => {
+            setDrawerSessions([]);
+            setDrawerActiveId(null);
+            setDrawerSecondaryId(null);
+          }}
+        />
       </div>
 
       <CommandPalette
         open={cmdkOpen}
         onClose={() => setCmdkOpen(false)}
         nodes={nodes}
-        groups={groups}
+        networkDevices={networkDevices}
+        sites={sites}
         userRole={user.role}
         onSelectNode={(id, tab) => openNode(id, tab ?? 'overview')}
         onSwitchGlobal={(s) => openGlobal(s)}
-        onSelectGroup={(gid) => setSelectedGroupId(gid)}
+        onSelectSite={selectSite}
         onCopyTunnel={(n) => {
           const preset = n.tunnel_presets?.[0];
           const cmd = `parallax --server ${publicUrl} tunnel ${n.hostname} ${preset?.local_port ?? 9000}:${preset?.remote_host ?? '127.0.0.1'}:${preset?.remote_port ?? 9000}`;
           navigator.clipboard?.writeText(cmd);
           showToast(`${t('common.copied')}: ${cmd}`);
         }}
+        onCopyText={(text, label) => {
+          navigator.clipboard?.writeText(text);
+          showToast(`${t('common.copied')} (${label}): ${text}`);
+        }}
         onRebootNode={(n) => handleNodePower(n, 'reboot')}
       />
 
-      <GroupsModal
-        open={groupsModalOpen}
-        onClose={() => setGroupsModalOpen(false)}
-        groups={groups}
-        onChanged={refreshNodesAndMeta}
-        onToast={showToast}
-      />
+      {activeSite && (
+        <SiteEnrollModal
+          open={enrollModalOpen}
+          site={activeSite}
+          publicUrl={publicUrl}
+          onClose={() => setEnrollModalOpen(false)}
+          onToast={showToast}
+        />
+      )}
 
       {toast && (
         <div

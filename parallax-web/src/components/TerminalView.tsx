@@ -53,6 +53,7 @@ function TerminalPane({ node, theme, visible, splitOpen }: TerminalPaneProps) {
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const keepaliveRef = useRef<number | null>(null);
   const [status, setStatus] = useState<'disconnected' | 'connecting' | 'connected'>('disconnected');
 
   useEffect(() => {
@@ -90,6 +91,7 @@ function TerminalPane({ node, theme, visible, splitOpen }: TerminalPaneProps) {
 
     return () => {
       window.removeEventListener('resize', onResize);
+      if (keepaliveRef.current) window.clearInterval(keepaliveRef.current);
       wsRef.current?.close();
       term.dispose();
     };
@@ -122,6 +124,10 @@ function TerminalPane({ node, theme, visible, splitOpen }: TerminalPaneProps) {
 
   function connect() {
     if (!node || !termRef.current || !fitRef.current) return;
+    if (keepaliveRef.current) {
+      window.clearInterval(keepaliveRef.current);
+      keepaliveRef.current = null;
+    }
     wsRef.current?.close();
     termRef.current.reset();
     fitRef.current.fit();
@@ -137,6 +143,11 @@ function TerminalPane({ node, theme, visible, splitOpen }: TerminalPaneProps) {
     ws.onopen = () => {
       setStatus('connected');
       termRef.current?.focus();
+      keepaliveRef.current = window.setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        }
+      }, 20000);
     };
     ws.onmessage = (ev) => {
       if (ev.data instanceof ArrayBuffer) {
@@ -145,12 +156,22 @@ function TerminalPane({ node, theme, visible, splitOpen }: TerminalPaneProps) {
         termRef.current?.write(String(ev.data));
       }
     };
-    ws.onclose = () => setStatus('disconnected');
+    ws.onclose = () => {
+      if (keepaliveRef.current) {
+        window.clearInterval(keepaliveRef.current);
+        keepaliveRef.current = null;
+      }
+      setStatus('disconnected');
+    };
     ws.onerror = () => setStatus('disconnected');
     wsRef.current = ws;
   }
 
   function disconnect() {
+    if (keepaliveRef.current) {
+      window.clearInterval(keepaliveRef.current);
+      keepaliveRef.current = null;
+    }
     wsRef.current?.close();
     setStatus('disconnected');
   }

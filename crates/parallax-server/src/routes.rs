@@ -28,6 +28,8 @@ use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 use crate::alerts;
+use crate::netdev::{self, NetworkDeviceWithStatus};
+use crate::scheduler;
 
 use crate::auth::{
     build_clear_session_cookie, build_session_cookie, extract_bearer, extract_cookie,
@@ -38,7 +40,7 @@ use crate::db::{self, EnrollError};
 use crate::recorder::{read_decompressed_cast, AsciicastRecorder};
 use crate::state::{
     ActionOutcome, ActiveTunnelEntry, ActiveTunnelInfo, AppState, ConnectedAgent,
-    ProcessesAndServicesOutcome, ScriptRunOutcome,
+    ContainersOutcome, ProcessesAndServicesOutcome, ScriptRunOutcome, SubnetScanOutcome,
 };
 
 #[derive(Embed)]
@@ -83,10 +85,65 @@ pub fn router(state: AppState) -> Router {
             post(node_service_action),
         )
         .route("/api/v1/nodes/{node_id}/power", post(node_power_action))
-        .route("/api/v1/groups", get(get_groups).post(post_group))
         .route(
-            "/api/v1/groups/{group_id}",
-            patch(patch_group).delete(remove_group),
+            "/api/v1/nodes/{node_id}/updates/check",
+            post(check_node_updates),
+        )
+        .route(
+            "/api/v1/nodes/{node_id}/updates/install",
+            post(install_node_updates),
+        )
+        .route(
+            "/api/v1/nodes/{node_id}/containers",
+            get(get_node_containers),
+        )
+        .route(
+            "/api/v1/nodes/{node_id}/containers/{container_id}/action",
+            post(node_container_action),
+        )
+        .route(
+            "/api/v1/nodes/{node_id}/containers/{container_id}/logs",
+            get(get_node_container_logs),
+        )
+        .route(
+            "/api/v1/nodes/{node_id}/scan-subnet",
+            post(scan_node_subnet),
+        )
+        .route("/api/v1/jobs", get(get_scheduled_jobs).post(post_scheduled_job))
+        .route(
+            "/api/v1/jobs/{job_id}",
+            patch(patch_scheduled_job).delete(remove_scheduled_job),
+        )
+        .route("/api/v1/jobs/{job_id}/run", post(run_scheduled_job_now))
+        .route("/api/v1/sites", get(get_sites).post(post_site))
+        .route(
+            "/api/v1/sites/{site_id}",
+            patch(patch_site).delete(remove_site),
+        )
+        .route("/api/v1/groups", get(get_sites).post(post_site))
+        .route(
+            "/api/v1/groups/{site_id}",
+            patch(patch_site).delete(remove_site),
+        )
+        .route(
+            "/api/v1/network-devices",
+            get(get_network_devices).post(post_network_device),
+        )
+        .route(
+            "/api/v1/network-devices/{device_id}",
+            patch(patch_network_device).delete(remove_network_device),
+        )
+        .route(
+            "/api/v1/network-devices/{device_id}/poll",
+            post(poll_network_device_now),
+        )
+        .route(
+            "/api/v1/network-devices/{device_id}/port/{port_num}",
+            post(set_network_device_port),
+        )
+        .route(
+            "/api/v1/network-devices/{device_id}/reboot",
+            post(reboot_network_device),
         )
         .route("/api/v1/tunnels", get(get_active_tunnels))
         .route("/api/v1/tunnels/{tunnel_id}", delete(close_active_tunnel))
@@ -185,6 +242,40 @@ async fn health() -> impl IntoResponse {
         "service": "parallax-server",
         "version": env!("CARGO_PKG_VERSION"),
     }))
+}
+
+/// Extract the real client IP address, honoring standard reverse-proxy headers
+/// (HAProxy, Caddy, Nginx, Cloudflare) before falling back to the TCP socket peer address.
+fn extract_client_ip(headers: &HeaderMap, peer_addr: SocketAddr) -> String {
+    if let Some(val) = headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return val.to_string();
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty()) {
+            return first.to_string();
+        }
+    }
+    if let Some(val) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return val.to_string();
+    }
+    peer_addr.ip().to_string()
+}
+
+fn is_loopback_ip(ip: &str) -> bool {
+    ip == "127.0.0.1"
+        || ip == "::1"
+        || ip.starts_with("127.")
+        || ip.eq_ignore_ascii_case("::ffff:127.0.0.1")
 }
 
 // ---------------------------------------------------------------------------
@@ -490,7 +581,18 @@ async fn auth_me(user: AuthUser) -> impl IntoResponse {
 // Nodes, Telemetry History & Enrollment
 // ---------------------------------------------------------------------------
 
-async fn get_nodes(user: AuthUser, State(state): State<AppState>) -> Response {
+#[derive(Deserialize)]
+struct SiteFilterQuery {
+    site_id: Option<Uuid>,
+    #[serde(default)]
+    include_global: Option<bool>,
+}
+
+async fn get_nodes(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Query(query): Query<SiteFilterQuery>,
+) -> Response {
     if let Err(resp) = user.require(Role::Viewer) {
         return resp;
     }
@@ -500,13 +602,20 @@ async fn get_nodes(user: AuthUser, State(state): State<AppState>) -> Response {
             let visible: Vec<_> = nodes
                 .into_iter()
                 .filter(|n| user.can_access_node(&n.tags))
+                .filter(|n| query.site_id.is_none() || n.site_id == query.site_id)
                 .map(|mut node| {
                     if let Some(connected) = agents.get(&node.id) {
                         node.status = "online".to_string();
                         node.telemetry = connected.latest_telemetry.clone();
+                        if connected.host_details.is_some() {
+                            node.host_details = connected.host_details.clone();
+                        }
                         if connected.agent_version.is_some() {
                             node.agent_version = connected.agent_version.clone();
                         }
+                    } else {
+                        node.status = "offline".to_string();
+                        node.telemetry = None;
                     }
                     node
                 })
@@ -554,6 +663,8 @@ struct PatchNodeRequest {
     tags: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     group_id: Option<Option<Uuid>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    site_id: Option<Option<Uuid>>,
     #[serde(default)]
     notes: Option<String>,
     #[serde(default)]
@@ -569,8 +680,9 @@ async fn patch_node(
     Path(node_id): Path<Uuid>,
     Json(req): Json<PatchNodeRequest>,
 ) -> Response {
-    // Tags and group assignment require Admin; notes, tunnel_presets, mac_address allow Operator.
-    let needs_admin = req.tags.is_some() || req.group_id.is_some();
+    let effective_site = req.site_id.or(req.group_id);
+    // Tags and site assignment require Admin; notes, tunnel_presets, mac_address allow Operator.
+    let needs_admin = req.tags.is_some() || effective_site.is_some();
     if needs_admin {
         if let Err(resp) = user.require(Role::Admin) {
             return resp;
@@ -591,7 +703,7 @@ async fn patch_node(
         &state.db,
         node_id,
         req.tags.as_deref(),
-        req.group_id,
+        effective_site,
         req.notes.as_deref(),
         req.tunnel_presets.as_deref(),
         mac_opt,
@@ -654,12 +766,13 @@ async fn delete_node(
 async fn enroll(
     State(state): State<AppState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<EnrollRequest>,
 ) -> Response {
     if let Err(resp) = check_rate_limit(&state, "enroll", peer_addr, 15).await {
         return resp;
     }
-    let ip = Some(peer_addr.ip().to_string());
+    let ip = Some(extract_client_ip(&headers, peer_addr));
     match db::enroll_node(&state.db, &req, ip.clone()).await {
         Ok(resp) => {
             info!(
@@ -746,8 +859,8 @@ async fn ws_agent_handler(
         }
     };
 
-    let ip_str = peer_addr.ip().to_string();
-    info!(node_id = %node.id, hostname = %node.hostname, peer = %peer_addr, "upgrading agent WebSocket");
+    let ip_str = extract_client_ip(&headers, peer_addr);
+    info!(node_id = %node.id, hostname = %node.hostname, peer = %ip_str, "upgrading agent WebSocket");
 
     ws.on_upgrade(move |socket| {
         handle_agent_socket(state, socket, node.id, node.hostname, ip_str)
@@ -772,11 +885,12 @@ async fn handle_agent_socket(
     let mut session = YamuxSession::spawn(ws_stream, yamux_cfg, yamux::Mode::Server);
     let yamux_handle = session.handle();
     let (control_tx, mut control_rx) = mpsc::channel::<ControlMessage>(64);
+    let control_tx_ref = control_tx.clone();
     let (disconnect_tx, mut disconnect_rx) = watch::channel(false);
 
     {
         let mut agents = state.agents.write().await;
-        agents.insert(
+        if let Some(prev) = agents.insert(
             node_id,
             ConnectedAgent {
                 node_id,
@@ -786,9 +900,12 @@ async fn handle_agent_socket(
                 control_tx,
                 disconnect_tx,
                 latest_telemetry: None,
+                host_details: None,
                 telemetry_history: VecDeque::new(),
             },
-        );
+        ) {
+            let _ = prev.disconnect_tx.send(true);
+        }
     }
 
     info!(node_id = %node_id, hostname = %initial_hostname, "agent yamux session established");
@@ -820,6 +937,7 @@ async fn handle_agent_socket(
                                 os_info,
                                 arch,
                                 agent_version,
+                                local_ip,
                             } => {
                                 hostname = h.clone();
                                 info!(
@@ -828,6 +946,7 @@ async fn handle_agent_socket(
                                     os = %os_info,
                                     arch = %arch,
                                     agent_version = %agent_version,
+                                    local_ip = ?local_ip,
                                     "received AgentHello"
                                 );
                                 if let Err(err) = db::update_node_metadata(
@@ -836,6 +955,17 @@ async fn handle_agent_socket(
                                 .await
                                 {
                                     warn!(node_id = %node_id, "failed to update node metadata: {err}");
+                                }
+                                if let Some(ref lan_ip) = local_ip {
+                                    if !lan_ip.trim().is_empty() && is_loopback_ip(&peer_ip) {
+                                        let _ = db::set_node_status(
+                                            &state.db,
+                                            node_id,
+                                            "online",
+                                            Some(lan_ip.trim()),
+                                        )
+                                        .await;
+                                    }
                                 }
                                 if let Some(agent) = state.agents.write().await.get_mut(&node_id) {
                                     agent.hostname = hostname.clone();
@@ -956,6 +1086,37 @@ async fn handle_agent_socket(
                                     let _ = tx.send(ActionOutcome { success, message });
                                 }
                             }
+                            ControlMessage::HostDetailsUpdate(details) => {
+                                if let Some(agent) = state.agents.write().await.get_mut(&node_id) {
+                                    agent.host_details = Some(details.clone());
+                                }
+                                let _ = db::update_node_host_details(&state.db, node_id, &details).await;
+                            }
+                            ControlMessage::ContainersList {
+                                request_id,
+                                runtime,
+                                containers,
+                            } => {
+                                if let Some(tx) =
+                                    state.pending_containers.write().await.remove(&request_id)
+                                {
+                                    let _ = tx.send(ContainersOutcome {
+                                        runtime,
+                                        containers,
+                                    });
+                                }
+                            }
+                            ControlMessage::SubnetScanResult {
+                                request_id,
+                                subnet,
+                                hosts,
+                            } => {
+                                if let Some(tx) =
+                                    state.pending_scans.write().await.remove(&request_id)
+                                {
+                                    let _ = tx.send(SubnetScanOutcome { subnet, hosts });
+                                }
+                            }
                             other => {
                                 debug!(node_id = %node_id, ?other, "received control message");
                             }
@@ -974,9 +1135,24 @@ async fn handle_agent_socket(
         }
     }
 
-    state.agents.write().await.remove(&node_id);
-    let _ = db::set_node_status(&state.db, node_id, "offline", None).await;
-    info!(node_id = %node_id, "agent disconnected and marked offline");
+    // Only remove from live map & mark offline if no newer session replaced this one.
+    let should_mark_offline = {
+        let mut agents = state.agents.write().await;
+        if agents
+            .get(&node_id)
+            .map(|a| a.control_tx.same_channel(&control_tx_ref))
+            .unwrap_or(false)
+        {
+            agents.remove(&node_id);
+            true
+        } else {
+            false
+        }
+    };
+    if should_mark_offline {
+        let _ = db::set_node_status(&state.db, node_id, "offline", None).await;
+        info!(node_id = %node_id, "agent disconnected and marked offline");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -994,6 +1170,7 @@ struct TerminalQuery {
 #[serde(tag = "type", rename_all = "snake_case")]
 enum BrowserTerminalControl {
     Resize { cols: u16, rows: u16 },
+    Ping,
 }
 
 async fn ensure_node_access(
@@ -1133,11 +1310,39 @@ async fn handle_terminal_ws(
     let (mut ws_tx, mut ws_rx) = ws.split();
     let mut recording_paused_echo = false;
 
+    // Dedicated reader task so `read_pty_output_frame` is NEVER cancelled mid-frame by `tokio::select!`.
+    let (pty_out_tx, mut pty_out_rx) = mpsc::channel::<PtyOutputFrame>(64);
+    let pty_reader_task = tokio::spawn(async move {
+        loop {
+            match read_pty_output_frame(&mut pty_read).await {
+                Ok(Some(frame)) => {
+                    if pty_out_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    debug!("PTY output stream ended: {err}");
+                    break;
+                }
+            }
+        }
+    });
+
+    // Periodic WebSocket Ping keeps HAProxy / VPN / NAT tunnels alive during idle periods.
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
-            frame_res = read_pty_output_frame(&mut pty_read) => {
-                match frame_res {
-                    Ok(Some(PtyOutputFrame::Output(chunk))) => {
+            _ = ping_interval.tick() => {
+                if ws_tx.send(WsMessage::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            maybe_frame = pty_out_rx.recv() => {
+                match maybe_frame {
+                    Some(PtyOutputFrame::Output(chunk)) => {
                         if recording_paused_echo {
                             recording_paused_echo = false;
                             if let Some(rec) = recorder.as_mut() {
@@ -1151,7 +1356,7 @@ async fn handle_terminal_ws(
                             break;
                         }
                     }
-                    Ok(Some(PtyOutputFrame::SensitiveOutput(chunk))) => {
+                    Some(PtyOutputFrame::SensitiveOutput(chunk)) => {
                         // PTY echo is disabled (e.g. sudo/passwd/ssh prompt): forward live
                         // to browser, but pause Asciicast recording so secrets are never written.
                         if !recording_paused_echo {
@@ -1166,7 +1371,7 @@ async fn handle_terminal_ws(
                             break;
                         }
                     }
-                    Ok(None) | Err(_) => break,
+                    None => break,
                 }
             }
             ws_msg = ws_rx.next() => {
@@ -1177,29 +1382,40 @@ async fn handle_terminal_ws(
                         }
                     }
                     Some(Ok(WsMessage::Text(text))) => {
-                        if let Ok(BrowserTerminalControl::Resize { cols, rows }) =
-                            serde_json::from_str::<BrowserTerminalControl>(&text)
-                        {
-                            if write_pty_frame(&mut pty_write, &PtyFrame::Resize(PtyResize { cols, rows }))
-                                .await
-                                .is_err()
-                            {
-                                break;
+                        match serde_json::from_str::<BrowserTerminalControl>(&text) {
+                            Ok(BrowserTerminalControl::Resize { cols, rows }) => {
+                                if write_pty_frame(&mut pty_write, &PtyFrame::Resize(PtyResize { cols, rows }))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
-                        } else if write_pty_frame(&mut pty_write, &PtyFrame::Data(text.as_bytes().to_vec()))
-                            .await
-                            .is_err()
-                        {
-                            break;
+                            Ok(BrowserTerminalControl::Ping) => {
+                                // Client-side keepalive; nothing to forward to PTY.
+                            }
+                            Err(_) => {
+                                if write_pty_frame(&mut pty_write, &PtyFrame::Data(text.as_bytes().to_vec()))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                         }
                     }
+                    Some(Ok(WsMessage::Ping(payload))) => {
+                        let _ = ws_tx.send(WsMessage::Pong(payload)).await;
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {}
                     Some(Ok(WsMessage::Close(_))) | None => break,
-                    Some(Ok(_)) => {}
                     Some(Err(_)) => break,
                 }
             }
         }
     }
+
+    pty_reader_task.abort();
 
     if let Some(rec) = recorder {
         let _ = rec.finish();
@@ -1207,11 +1423,15 @@ async fn handle_terminal_ws(
     let _ = db::finish_terminal_session(&state.db, session_id).await;
 }
 
-async fn get_recordings(user: AuthUser, State(state): State<AppState>) -> Response {
+async fn get_recordings(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Query(query): Query<SiteFilterQuery>,
+) -> Response {
     if let Err(resp) = user.require(Role::Viewer) {
         return resp;
     }
-    match db::list_terminal_sessions(&state.db).await {
+    match db::list_terminal_sessions(&state.db, query.site_id).await {
         Ok(sessions) => Json(sessions).into_response(),
         Err(err) => {
             error!("failed to list recordings: {err}");
@@ -1809,6 +2029,8 @@ struct CreateEnrollmentTokenRequest {
     ttl_hours: Option<i64>,
     #[serde(default)]
     default_tags: Vec<String>,
+    #[serde(default)]
+    site_id: Option<Uuid>,
 }
 
 async fn post_enrollment_token(
@@ -1825,6 +2047,7 @@ async fn post_enrollment_token(
         req.max_uses.unwrap_or(10),
         req.ttl_hours.unwrap_or(24 * 7),
         req.default_tags,
+        req.site_id,
     )
     .await
     {
@@ -2386,21 +2609,42 @@ struct CreateAlertRequest {
     name: String,
     metric: String,
     threshold: f64,
+    #[serde(default)]
     webhook_url: String,
     #[serde(default = "default_webhook_type")]
     webhook_type: String,
+    #[serde(default)]
+    site_id: Option<Uuid>,
+    #[serde(default)]
+    remediation_script_id: Option<Uuid>,
+    #[serde(default)]
+    remediation_command: Option<String>,
 }
 
 fn default_webhook_type() -> String {
     "generic".to_string()
 }
 
-async fn get_alerts(user: AuthUser, State(state): State<AppState>) -> Response {
+async fn get_alerts(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Query(query): Query<SiteFilterQuery>,
+) -> Response {
     if let Err(resp) = user.require(Role::Viewer) {
         return resp;
     }
+    let include_global = query.include_global.unwrap_or(true);
     match db::list_alert_rules(&state.db).await {
-        Ok(rules) => Json(rules).into_response(),
+        Ok(rules) => {
+            let filtered: Vec<_> = match query.site_id {
+                Some(sid) => rules
+                    .into_iter()
+                    .filter(|r| r.site_id == Some(sid) || (include_global && r.site_id.is_none()))
+                    .collect(),
+                None => rules,
+            };
+            Json(filtered).into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -2421,6 +2665,9 @@ async fn post_alert(
         req.threshold,
         req.webhook_url.trim(),
         req.webhook_type.trim(),
+        req.site_id,
+        req.remediation_script_id,
+        req.remediation_command.as_deref(),
     )
     .await
     {
@@ -3117,35 +3364,94 @@ async fn get_all_nodes_history(user: AuthUser, State(state): State<AppState>) ->
     Json(map).into_response()
 }
 
-async fn get_groups(user: AuthUser, State(state): State<AppState>) -> Response {
+async fn get_sites(user: AuthUser, State(state): State<AppState>) -> Response {
     if let Err(resp) = user.require(Role::Viewer) {
         return resp;
     }
-    match db::list_groups(&state.db).await {
-        Ok(groups) => Json(groups).into_response(),
+    let mut sites = match db::list_sites(&state.db).await {
+        Ok(s) => s,
         Err(err) => {
-            error!("list_groups failed: {err}");
-            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            error!("list_sites failed: {err}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
+    };
+    let nodes = db::list_nodes(&state.db).await.unwrap_or_default();
+    let netdevs = db::list_network_devices(&state.db).await.unwrap_or_default();
+    let agents = state.agents.read().await;
+    let nd_states = state.netdev_states.read().await;
+    let firing = state.firing_alerts.read().await;
+
+    for site in &mut sites {
+        let s_nodes: Vec<_> = nodes
+            .iter()
+            .filter(|n| n.site_id == Some(site.id) && user.can_access_node(&n.tags))
+            .collect();
+        site.total_nodes = s_nodes.len();
+        let mut cpu_sum = 0.0f32;
+        let mut cpu_cnt = 0usize;
+        for n in &s_nodes {
+            if let Some(a) = agents.get(&n.id) {
+                site.online_nodes += 1;
+                if let Some(ref t) = a.latest_telemetry {
+                    cpu_sum += t.cpu_usage_percent;
+                    cpu_cnt += 1;
+                }
+            }
+        }
+        site.avg_cpu = if cpu_cnt > 0 { cpu_sum / cpu_cnt as f32 } else { 0.0 };
+
+        let s_node_ids: Vec<Uuid> = s_nodes.iter().map(|n| n.id).collect();
+        site.firing_alerts = firing
+            .iter()
+            .filter(|f| s_node_ids.contains(&f.node_id))
+            .count();
+
+        let s_nd: Vec<_> = netdevs.iter().filter(|d| d.site_id == Some(site.id)).collect();
+        site.total_network_devices = s_nd.len();
+        site.online_network_devices = s_nd
+            .iter()
+            .filter(|d| nd_states.get(&d.id).map(|r| r.snapshot.online).unwrap_or(false))
+            .count();
+
+        // Compute 0..100 health score
+        let total_assets = site.total_nodes + site.total_network_devices;
+        let online_assets = site.online_nodes + site.online_network_devices;
+        let base_score = if total_assets == 0 {
+            100.0
+        } else {
+            (online_assets as f32 / total_assets as f32) * 100.0
+        };
+        let penalty = (site.firing_alerts as f32) * 15.0;
+        site.health_score = (base_score - penalty).clamp(0.0, 100.0) as u8;
     }
+
+    Json(sites).into_response()
 }
 
 #[derive(Deserialize)]
-struct CreateGroupRequest {
+struct CreateSiteRequest {
     name: String,
     #[serde(default)]
-    description: String,
+    slug: Option<String>,
     #[serde(default)]
     icon: String,
     #[serde(default)]
-    color: String,
+    client_info: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    subnet_cidr: String,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    gateway_node_id: Option<Uuid>,
 }
 
-async fn post_group(
+async fn post_site(
     user: AuthUser,
     State(state): State<AppState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
-    Json(req): Json<CreateGroupRequest>,
+    Json(req): Json<CreateSiteRequest>,
 ) -> Response {
     if let Err(resp) = user.require(Role::Admin) {
         return resp;
@@ -3153,29 +3459,45 @@ async fn post_group(
     if req.name.trim().is_empty() {
         return (
             StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "group name cannot be empty" })),
+            Json(serde_json::json!({ "error": "site name cannot be empty" })),
         )
             .into_response();
     }
-    match db::create_group(&state.db, &req.name, &req.description, &req.icon, &req.color).await {
-        Ok(group) => {
+    let info_str = if !req.client_info.trim().is_empty() {
+        req.client_info.as_str()
+    } else {
+        req.description.as_str()
+    };
+    match db::create_site(
+        &state.db,
+        &req.name,
+        req.slug.as_deref(),
+        &req.icon,
+        info_str,
+        &req.subnet_cidr,
+        &req.notes,
+        req.gateway_node_id,
+    )
+    .await
+    {
+        Ok(site) => {
             db::write_audit_log(
                 &state.db,
                 Some(user.id),
                 &user.username,
-                "group.create",
-                &group.name,
+                "site.create",
+                &site.name,
                 Some(&peer_addr.ip().to_string()),
-                &format!("group_id={}", group.id),
+                &format!("slug={}", site.slug),
             )
             .await;
-            (StatusCode::CREATED, Json(group)).into_response()
+            (StatusCode::CREATED, Json(site)).into_response()
         }
         Err(err) => {
-            error!("create_group failed: {err}");
+            error!("create_site failed: {err}");
             (
                 StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "group name already exists or invalid" })),
+                Json(serde_json::json!({ "error": "site name or slug already exists" })),
             )
                 .into_response()
         }
@@ -3183,67 +3505,74 @@ async fn post_group(
 }
 
 #[derive(Deserialize)]
-struct PatchGroupRequest {
+struct PatchSiteRequest {
     name: Option<String>,
-    description: Option<String>,
+    slug: Option<String>,
     icon: Option<String>,
-    color: Option<String>,
+    client_info: Option<String>,
+    subnet_cidr: Option<String>,
+    notes: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    gateway_node_id: Option<Option<Uuid>>,
 }
 
-async fn patch_group(
+async fn patch_site(
     user: AuthUser,
     State(state): State<AppState>,
-    Path(group_id): Path<Uuid>,
-    Json(req): Json<PatchGroupRequest>,
+    Path(site_id): Path<Uuid>,
+    Json(req): Json<PatchSiteRequest>,
 ) -> Response {
     if let Err(resp) = user.require(Role::Admin) {
         return resp;
     }
-    match db::update_group(
+    match db::update_site(
         &state.db,
-        group_id,
+        site_id,
         req.name.as_deref(),
-        req.description.as_deref(),
+        req.slug.as_deref(),
         req.icon.as_deref(),
-        req.color.as_deref(),
+        req.client_info.as_deref(),
+        req.subnet_cidr.as_deref(),
+        req.notes.as_deref(),
+        req.gateway_node_id,
     )
     .await
     {
         Ok(true) => Json(serde_json::json!({ "status": "updated" })).into_response(),
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => {
-            error!("update_group failed: {err}");
+            error!("update_site failed: {err}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
 }
 
-async fn remove_group(
+async fn remove_site(
     user: AuthUser,
     State(state): State<AppState>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
-    Path(group_id): Path<Uuid>,
+    Path(site_id): Path<Uuid>,
 ) -> Response {
     if let Err(resp) = user.require(Role::Admin) {
         return resp;
     }
-    match db::delete_group(&state.db, group_id).await {
+    match db::delete_site(&state.db, site_id).await {
         Ok(true) => {
             db::write_audit_log(
                 &state.db,
                 Some(user.id),
                 &user.username,
-                "group.delete",
-                &group_id.to_string(),
+                "site.delete",
+                &site_id.to_string(),
                 Some(&peer_addr.ip().to_string()),
-                "group deleted",
+                "site deleted",
             )
             .await;
             Json(serde_json::json!({ "status": "deleted" })).into_response()
         }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(err) => {
-            error!("delete_group failed: {err}");
+            error!("delete_site failed: {err}");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
         }
     }
@@ -3601,5 +3930,776 @@ async fn node_power_action(
             )
                 .into_response()
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Agentless Network Devices (SNMPv2c / TP-Link TL-SG108E)
+// ---------------------------------------------------------------------------
+
+async fn get_network_devices(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Query(query): Query<SiteFilterQuery>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    let devices = match db::list_network_devices(&state.db).await {
+        Ok(d) => d,
+        Err(err) => {
+            error!("list_network_devices failed: {err}");
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+    };
+    let runtime = state.netdev_states.read().await;
+    let out: Vec<NetworkDeviceWithStatus> = devices
+        .into_iter()
+        .filter(|d| query.site_id.is_none() || d.site_id == query.site_id)
+        .map(|device| {
+            let rt = runtime.get(&device.id);
+            NetworkDeviceWithStatus {
+                snapshot: rt.map(|r| r.snapshot.clone()),
+                history_rx_bps: rt
+                    .map(|r| r.history.iter().map(|h| h.rx_bps).collect())
+                    .unwrap_or_default(),
+                history_tx_bps: rt
+                    .map(|r| r.history.iter().map(|h| h.tx_bps).collect())
+                    .unwrap_or_default(),
+                device,
+            }
+        })
+        .collect();
+    Json(out).into_response()
+}
+
+#[derive(Deserialize)]
+struct CreateNetworkDeviceRequest {
+    name: String,
+    #[serde(default = "default_netdev_type")]
+    device_type: String,
+    host: String,
+    port: Option<u16>,
+    group_id: Option<Uuid>,
+    site_id: Option<Uuid>,
+    #[serde(default)]
+    snmp_community: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    notes: String,
+}
+
+fn default_netdev_type() -> String {
+    "snmp".to_string()
+}
+
+async fn post_network_device(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateNetworkDeviceRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    if req.name.trim().is_empty() || req.host.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "name and host are required" })),
+        )
+            .into_response();
+    }
+    let default_port = if req.device_type == "tplink_sg108e" {
+        80
+    } else {
+        161
+    };
+    let port = req.port.unwrap_or(default_port);
+
+    match db::create_network_device(
+        &state.db,
+        &req.name,
+        &req.device_type,
+        &req.host,
+        port,
+        req.site_id.or(req.group_id),
+        &req.snmp_community,
+        &req.username,
+        &req.password,
+        &req.notes,
+    )
+    .await
+    {
+        Ok(dev) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "netdev.create",
+                &dev.name,
+                Some(&peer_addr.ip().to_string()),
+                &format!("type={} host={}:{}", dev.device_type, dev.host, dev.port),
+            )
+            .await;
+            // Trigger immediate first poll in background
+            let st = state.clone();
+            let dev_clone = dev.clone();
+            tokio::spawn(async move {
+                netdev::poll_and_store_device(&st, &dev_clone).await;
+            });
+            (StatusCode::CREATED, Json(dev)).into_response()
+        }
+        Err(err) => {
+            error!("create_network_device failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchNetworkDeviceRequest {
+    name: Option<String>,
+    host: Option<String>,
+    port: Option<u16>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    group_id: Option<Option<Uuid>>,
+    snmp_community: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    notes: Option<String>,
+}
+
+async fn patch_network_device(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(device_id): Path<Uuid>,
+    Json(req): Json<PatchNetworkDeviceRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::update_network_device(
+        &state.db,
+        device_id,
+        req.name.as_deref(),
+        req.host.as_deref(),
+        req.port,
+        req.group_id,
+        req.snmp_community.as_deref(),
+        req.username.as_deref(),
+        req.password.as_deref(),
+        req.notes.as_deref(),
+    )
+    .await
+    {
+        Ok(true) => Json(serde_json::json!({ "status": "updated" })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            error!("update_network_device failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn remove_network_device(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(device_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::delete_network_device(&state.db, device_id).await {
+        Ok(true) => {
+            state.netdev_states.write().await.remove(&device_id);
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "netdev.delete",
+                &device_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                "network device deleted",
+            )
+            .await;
+            Json(serde_json::json!({ "status": "deleted" })).into_response()
+        }
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(err) => {
+            error!("delete_network_device failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+async fn poll_network_device_now(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(device_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    let Ok(Some(dev)) = db::get_network_device(&state.db, device_id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let snap = netdev::poll_and_store_device(&state, &dev).await;
+    Json(snap).into_response()
+}
+
+#[derive(Deserialize)]
+struct SetPortRequest {
+    enabled: bool,
+}
+
+async fn set_network_device_port(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path((device_id, port_num)): Path<(Uuid, u32)>,
+    Json(req): Json<SetPortRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    let Ok(Some(dev)) = db::get_network_device(&state.db, device_id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match netdev::tplink_set_port_state(&dev, port_num, req.enabled).await {
+        Ok(msg) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "netdev.port",
+                &dev.name,
+                Some(&peer_addr.ip().to_string()),
+                &format!("port={port_num} enabled={}", req.enabled),
+            )
+            .await;
+            let st = state.clone();
+            let dev_clone = dev.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                netdev::poll_and_store_device(&st, &dev_clone).await;
+            });
+            Json(serde_json::json!({ "success": true, "message": msg })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OS Patch Management, Docker/Podman Containers, Subnet Discovery & Cron Jobs
+// ---------------------------------------------------------------------------
+
+async fn check_node_updates(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(node_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let Some(agent) = state.agents.read().await.get(&node_id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline" })),
+        )
+            .into_response();
+    };
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_actions.write().await.insert(request_id, tx);
+    if agent
+        .control_tx
+        .send(ControlMessage::CheckOsUpdates { request_id })
+        .await
+        .is_err()
+    {
+        state.pending_actions.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    match timeout(Duration::from_secs(30), rx).await {
+        Ok(Ok(outcome)) => Json(serde_json::json!({
+            "success": outcome.success,
+            "message": outcome.message,
+        }))
+        .into_response(),
+        _ => {
+            state.pending_actions.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "timed out checking updates" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn install_node_updates(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let Some(agent) = state.agents.read().await.get(&node_id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline" })),
+        )
+            .into_response();
+    };
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_actions.write().await.insert(request_id, tx);
+    if agent
+        .control_tx
+        .send(ControlMessage::RunOsUpdates { request_id })
+        .await
+        .is_err()
+    {
+        state.pending_actions.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    match timeout(Duration::from_secs(180), rx).await {
+        Ok(Ok(outcome)) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "node.os_update",
+                &agent.hostname,
+                Some(&peer_addr.ip().to_string()),
+                &outcome.message,
+            )
+            .await;
+            let status = if outcome.success {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "success": outcome.success,
+                    "message": outcome.message,
+                })),
+            )
+                .into_response()
+        }
+        _ => {
+            state.pending_actions.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "OS update still running or timed out" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn get_node_containers(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(node_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let Some(agent) = state.agents.read().await.get(&node_id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline" })),
+        )
+            .into_response();
+    };
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_containers.write().await.insert(request_id, tx);
+    if agent
+        .control_tx
+        .send(ControlMessage::FetchContainers { request_id })
+        .await
+        .is_err()
+    {
+        state.pending_containers.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    match timeout(Duration::from_secs(15), rx).await {
+        Ok(Ok(data)) => Json(data).into_response(),
+        _ => {
+            state.pending_containers.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "timed out fetching containers" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ContainerActionRequest {
+    action: String,
+}
+
+async fn node_container_action(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path((node_id, container_id)): Path<(Uuid, String)>,
+    Json(req): Json<ContainerActionRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let Some(agent) = state.agents.read().await.get(&node_id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline" })),
+        )
+            .into_response();
+    };
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_actions.write().await.insert(request_id, tx);
+    if agent
+        .control_tx
+        .send(ControlMessage::ContainerAction {
+            request_id,
+            container_id: container_id.clone(),
+            action: req.action.clone(),
+        })
+        .await
+        .is_err()
+    {
+        state.pending_actions.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    match timeout(Duration::from_secs(20), rx).await {
+        Ok(Ok(outcome)) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "container.action",
+                &agent.hostname,
+                Some(&peer_addr.ip().to_string()),
+                &format!("container={} action={} ok={}", container_id, req.action, outcome.success),
+            )
+            .await;
+            let status = if outcome.success {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (
+                status,
+                Json(serde_json::json!({
+                    "success": outcome.success,
+                    "message": outcome.message,
+                })),
+            )
+                .into_response()
+        }
+        _ => {
+            state.pending_actions.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "timed out waiting for container action" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ContainerLogsQuery {
+    tail: Option<usize>,
+}
+
+async fn get_node_container_logs(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path((node_id, container_id)): Path<(Uuid, String)>,
+    Query(query): Query<ContainerLogsQuery>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let Some(agent) = state.agents.read().await.get(&node_id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline" })),
+        )
+            .into_response();
+    };
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_logs.write().await.insert(request_id, tx);
+    if agent
+        .control_tx
+        .send(ControlMessage::FetchContainerLogs {
+            request_id,
+            container_id,
+            tail: Some(query.tail.unwrap_or(150).clamp(10, 500)),
+        })
+        .await
+        .is_err()
+    {
+        state.pending_logs.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    match timeout(Duration::from_secs(15), rx).await {
+        Ok(Ok(lines)) => Json(serde_json::json!({ "lines": lines })).into_response(),
+        _ => {
+            state.pending_logs.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "timed out fetching container logs" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ScanSubnetRequest {
+    subnet_cidr: Option<String>,
+}
+
+async fn scan_node_subnet(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(node_id): Path<Uuid>,
+    Json(req): Json<ScanSubnetRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let Some(agent) = state.agents.read().await.get(&node_id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "scanner node is offline" })),
+        )
+            .into_response();
+    };
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_scans.write().await.insert(request_id, tx);
+    if agent
+        .control_tx
+        .send(ControlMessage::ScanSubnet {
+            request_id,
+            subnet_cidr: req.subnet_cidr,
+        })
+        .await
+        .is_err()
+    {
+        state.pending_scans.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+    match timeout(Duration::from_secs(30), rx).await {
+        Ok(Ok(result)) => Json(result).into_response(),
+        _ => {
+            state.pending_scans.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "subnet scan timed out" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn get_scheduled_jobs(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::list_scheduled_jobs(&state.db).await {
+        Ok(jobs) => Json(jobs).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateScheduledJobRequest {
+    name: String,
+    cron_expr: String,
+    command: String,
+    #[serde(default)]
+    script_id: Option<Uuid>,
+    #[serde(default)]
+    target_tags: Vec<String>,
+    #[serde(default)]
+    target_node_ids: Vec<String>,
+}
+
+async fn post_scheduled_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<CreateScheduledJobRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    if req.name.trim().is_empty() || req.command.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "name and command are required" })),
+        )
+            .into_response();
+    }
+    if req.cron_expr.split_whitespace().count() != 5 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "cron_expr must have 5 fields (min hour dom month dow)" })),
+        )
+            .into_response();
+    }
+    match db::create_scheduled_job(
+        &state.db,
+        &req.name,
+        &req.cron_expr,
+        &req.command,
+        req.script_id,
+        &req.target_tags,
+        &req.target_node_ids,
+    )
+    .await
+    {
+        Ok(job) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "cron.create",
+                &job.name,
+                Some(&peer_addr.ip().to_string()),
+                &format!("cron='{}'", job.cron_expr),
+            )
+            .await;
+            (StatusCode::CREATED, Json(job)).into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PatchScheduledJobRequest {
+    enabled: bool,
+}
+
+async fn patch_scheduled_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+    Json(req): Json<PatchScheduledJobRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::set_scheduled_job_enabled(&state.db, job_id, req.enabled).await {
+        Ok(true) => Json(serde_json::json!({ "status": "updated", "enabled": req.enabled })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn remove_scheduled_job(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    match db::delete_scheduled_job(&state.db, job_id).await {
+        Ok(true) => Json(serde_json::json!({ "status": "deleted" })).into_response(),
+        Ok(false) => StatusCode::NOT_FOUND.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn run_scheduled_job_now(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    let Ok(jobs) = db::list_scheduled_jobs(&state.db).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Some(job) = jobs.into_iter().find(|j| j.id == job_id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let count = scheduler::execute_scheduled_job(&state, &job).await;
+    Json(serde_json::json!({ "status": "dispatched", "nodes": count })).into_response()
+}
+
+async fn reboot_network_device(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(device_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Admin) {
+        return resp;
+    }
+    let Ok(Some(dev)) = db::get_network_device(&state.db, device_id).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match netdev::tplink_reboot(&dev).await {
+        Ok(msg) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "netdev.reboot",
+                &dev.name,
+                Some(&peer_addr.ip().to_string()),
+                "switch reboot requested",
+            )
+            .await;
+            Json(serde_json::json!({ "success": true, "message": msg })).into_response()
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
     }
 }

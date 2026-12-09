@@ -4,18 +4,24 @@ import type {
   ApiKeyRecord,
   AuditLogRecord,
   AuthStatus,
+  ContainersResponse,
   EnrollmentTokenRecord,
   FileEntry,
   FiringAlert,
+  NetworkDeviceSnapshot,
+  NetworkDeviceWithStatus,
   NodeGroup,
   NodeSparklineSeries,
   NodeSummary,
   ProcessesAndServicesResponse,
   Role,
   RoleDefinition,
+  ScheduledJobRecord,
   ScriptRecord,
   ScriptRunRecord,
+  SiteSummary,
   SshKeyRecord,
+  SubnetScanResponse,
   TelemetryPayload,
   TerminalSessionSummary,
   TunnelPreset,
@@ -83,7 +89,8 @@ export const api = {
       body: JSON.stringify({ code }),
     }),
 
-  listNodes: () => request<NodeSummary[]>('/api/v1/nodes'),
+  listNodes: (siteId?: string | null) =>
+    request<NodeSummary[]>(siteId ? `/api/v1/nodes?site_id=${encodeURIComponent(siteId)}` : '/api/v1/nodes'),
   allNodesHistory: () => request<Record<string, NodeSparklineSeries>>('/api/v1/nodes/history'),
   nodeHistory: (nodeId: string) => request<TelemetryPayload[]>(`/api/v1/nodes/${nodeId}/history`),
   updateNodeTags: (nodeId: string, tags: string[]) =>
@@ -96,6 +103,7 @@ export const api = {
     patch: {
       tags?: string[];
       group_id?: string | null;
+      site_id?: string | null;
       notes?: string;
       tunnel_presets?: TunnelPreset[];
       mac_address?: string | null;
@@ -108,7 +116,41 @@ export const api = {
   deleteNode: (nodeId: string) =>
     request<{ status: string }>(`/api/v1/nodes/${nodeId}`, { method: 'DELETE' }),
 
-  // Groups / Sites
+  // Multi-Tenant Sites / Workspaces
+  listSites: () => request<SiteSummary[]>('/api/v1/sites'),
+  createSite: (payload: {
+    name: string;
+    slug?: string;
+    icon?: string;
+    client_info?: string;
+    subnet_cidr?: string;
+    notes?: string;
+    gateway_node_id?: string | null;
+  }) =>
+    request<SiteSummary>('/api/v1/sites', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateSite: (
+    siteId: string,
+    patch: {
+      name?: string;
+      slug?: string;
+      icon?: string;
+      client_info?: string;
+      subnet_cidr?: string;
+      notes?: string;
+      gateway_node_id?: string | null;
+    }
+  ) =>
+    request<{ status: string }>(`/api/v1/sites/${siteId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteSite: (siteId: string) =>
+    request<{ status: string }>(`/api/v1/sites/${siteId}`, { method: 'DELETE' }),
+
+  // Legacy Group aliases
   listGroups: () => request<NodeGroup[]>('/api/v1/groups'),
   createGroup: (payload: { name: string; description?: string; icon?: string; color?: string }) =>
     request<NodeGroup>('/api/v1/groups', {
@@ -157,7 +199,131 @@ export const api = {
       body: JSON.stringify({ action }),
     }),
 
-  listRecordings: () => request<TerminalSessionSummary[]>('/api/v1/recordings'),
+  // Agentless Network Devices (SNMP / TP-Link TL-SG108E)
+  listNetworkDevices: (siteId?: string | null) =>
+    request<NetworkDeviceWithStatus[]>(
+      siteId
+        ? `/api/v1/network-devices?site_id=${encodeURIComponent(siteId)}`
+        : '/api/v1/network-devices'
+    ),
+  createNetworkDevice: (payload: {
+    name: string;
+    device_type: 'snmp' | 'tplink_sg108e';
+    host: string;
+    port?: number;
+    group_id?: string | null;
+    site_id?: string | null;
+    snmp_community?: string;
+    username?: string;
+    password?: string;
+    notes?: string;
+  }) =>
+    request<NetworkDeviceWithStatus>('/api/v1/network-devices', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateNetworkDevice: (
+    deviceId: string,
+    patch: {
+      name?: string;
+      host?: string;
+      port?: number;
+      group_id?: string | null;
+      site_id?: string | null;
+      snmp_community?: string;
+      username?: string;
+      password?: string;
+      notes?: string;
+    }
+  ) =>
+    request<{ status: string }>(`/api/v1/network-devices/${deviceId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteNetworkDevice: (deviceId: string) =>
+    request<{ status: string }>(`/api/v1/network-devices/${deviceId}`, { method: 'DELETE' }),
+  pollNetworkDevice: (deviceId: string) =>
+    request<NetworkDeviceSnapshot>(`/api/v1/network-devices/${deviceId}/poll`, { method: 'POST' }),
+  setNetworkDevicePort: (deviceId: string, portNum: number, enabled: boolean) =>
+    request<{ success: boolean; message: string }>(
+      `/api/v1/network-devices/${deviceId}/port/${portNum}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ enabled }),
+      }
+    ),
+  rebootNetworkDevice: (deviceId: string) =>
+    request<{ success: boolean; message: string }>(`/api/v1/network-devices/${deviceId}/reboot`, {
+      method: 'POST',
+    }),
+
+  // OS Patch Management
+  checkNodeUpdates: (nodeId: string) =>
+    request<{ success: boolean; message: string }>(`/api/v1/nodes/${nodeId}/updates/check`, {
+      method: 'POST',
+    }),
+  installNodeUpdates: (nodeId: string) =>
+    request<{ success: boolean; message: string }>(`/api/v1/nodes/${nodeId}/updates/install`, {
+      method: 'POST',
+    }),
+
+  // Docker / Podman Containers
+  listNodeContainers: (nodeId: string) =>
+    request<ContainersResponse>(`/api/v1/nodes/${nodeId}/containers`),
+  nodeContainerAction: (
+    nodeId: string,
+    containerId: string,
+    action: 'start' | 'stop' | 'restart'
+  ) =>
+    request<{ success: boolean; message: string }>(
+      `/api/v1/nodes/${nodeId}/containers/${encodeURIComponent(containerId)}/action`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      }
+    ),
+  fetchNodeContainerLogs: (nodeId: string, containerId: string, tail = 150) =>
+    request<{ lines: string[] }>(
+      `/api/v1/nodes/${nodeId}/containers/${encodeURIComponent(containerId)}/logs?tail=${tail}`
+    ),
+
+  // LAN Subnet Discovery
+  scanNodeSubnet: (nodeId: string, subnetCidr?: string) =>
+    request<SubnetScanResponse>(`/api/v1/nodes/${nodeId}/scan-subnet`, {
+      method: 'POST',
+      body: JSON.stringify({ subnet_cidr: subnetCidr || null }),
+    }),
+
+  // Scheduled Cron Jobs
+  listScheduledJobs: () => request<ScheduledJobRecord[]>('/api/v1/jobs'),
+  createScheduledJob: (payload: {
+    name: string;
+    cron_expr: string;
+    command: string;
+    script_id?: string | null;
+    target_tags?: string[];
+    target_node_ids?: string[];
+  }) =>
+    request<ScheduledJobRecord>('/api/v1/jobs', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  toggleScheduledJob: (jobId: string, enabled: boolean) =>
+    request<{ status: string; enabled: boolean }>(`/api/v1/jobs/${jobId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ enabled }),
+    }),
+  deleteScheduledJob: (jobId: string) =>
+    request<{ status: string }>(`/api/v1/jobs/${jobId}`, { method: 'DELETE' }),
+  runScheduledJobNow: (jobId: string) =>
+    request<{ status: string; nodes: number }>(`/api/v1/jobs/${jobId}/run`, {
+      method: 'POST',
+    }),
+
+  listRecordings: (siteId?: string | null) =>
+    request<TerminalSessionSummary[]>(
+      siteId ? `/api/v1/recordings?site_id=${encodeURIComponent(siteId)}` : '/api/v1/recordings'
+    ),
   pinRecording: (sessionId: string, pinned: boolean) =>
     request<{ status: string; pinned: boolean }>(`/api/v1/recordings/${sessionId}/pin`, {
       method: 'PATCH',
@@ -203,13 +369,19 @@ export const api = {
     ),
 
   listEnrollmentTokens: () => request<EnrollmentTokenRecord[]>('/api/v1/enrollment-tokens'),
-  createEnrollmentToken: (maxUses: number, ttlHours: number, defaultTags: string[]) =>
+  createEnrollmentToken: (
+    maxUses: number,
+    ttlHours: number,
+    defaultTags: string[],
+    siteId?: string | null
+  ) =>
     request<EnrollmentTokenRecord>('/api/v1/enrollment-tokens', {
       method: 'POST',
       body: JSON.stringify({
         max_uses: maxUses,
         ttl_hours: ttlHours,
         default_tags: defaultTags,
+        site_id: siteId ?? null,
       }),
     }),
   deleteEnrollmentToken: (token: string) =>
@@ -297,13 +469,22 @@ export const api = {
       }),
     }),
 
-  listAlerts: () => request<AlertRuleRecord[]>('/api/v1/alerts'),
+  listAlerts: (siteId?: string | null, includeGlobal = true) => {
+    const params = new URLSearchParams();
+    if (siteId) params.set('site_id', siteId);
+    params.set('include_global', String(includeGlobal));
+    const qs = params.toString();
+    return request<AlertRuleRecord[]>(qs ? `/api/v1/alerts?${qs}` : '/api/v1/alerts');
+  },
   createAlert: (payload: {
     name: string;
     metric: string;
     threshold: number;
     webhook_url: string;
     webhook_type: string;
+    site_id?: string | null;
+    remediation_script_id?: string | null;
+    remediation_command?: string | null;
   }) =>
     request<AlertRuleRecord>('/api/v1/alerts', {
       method: 'POST',

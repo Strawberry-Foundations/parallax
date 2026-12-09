@@ -3,8 +3,8 @@ use std::str::FromStr;
 use anyhow::Context;
 use chrono::{DateTime, Duration, Utc};
 use parallax_core::{
-    EnrollRequest, EnrollResponse, NodeGroup, NodeSummary, ScriptRecord, ScriptRunRecord,
-    TerminalSessionSummary, TunnelPreset,
+    EnrollRequest, EnrollResponse, HostDetails, NodeSummary, ScriptRecord, ScriptRunRecord,
+    SiteSummary, TerminalSessionSummary, TunnelPreset,
 };
 use rand::RngCore;
 use serde::Serialize;
@@ -50,6 +50,7 @@ pub struct EnrollmentTokenRecord {
     pub max_uses: i64,
     pub used_count: i64,
     pub default_tags: Vec<String>,
+    pub site_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,6 +74,24 @@ pub struct AlertRuleRecord {
     pub webhook_url: String,
     pub webhook_type: String,
     pub enabled: bool,
+    pub site_id: Option<Uuid>,
+    pub remediation_script_id: Option<Uuid>,
+    pub remediation_command: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScheduledJobRecord {
+    pub id: Uuid,
+    pub name: String,
+    pub cron_expr: String,
+    pub command: String,
+    pub script_id: Option<Uuid>,
+    pub target_tags: Vec<String>,
+    pub target_node_ids: Vec<String>,
+    pub enabled: bool,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
     pub created_at: String,
 }
 
@@ -82,6 +101,24 @@ pub struct SshKeyRecord {
     pub name: String,
     pub public_key: String,
     pub fingerprint: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkDeviceRecord {
+    pub id: Uuid,
+    pub name: String,
+    pub device_type: String, // "snmp" | "tplink_sg108e"
+    pub host: String,
+    pub port: u16,
+    pub group_id: Option<Uuid>,
+    pub site_id: Option<Uuid>,
+    pub snmp_community: String,
+    pub username: String,
+    #[serde(skip_serializing)]
+    pub password: String,
+    pub has_password: bool,
+    pub notes: String,
     pub created_at: String,
 }
 
@@ -331,6 +368,26 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     .execute(pool)
     .await?;
 
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS network_devices (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            device_type TEXT NOT NULL DEFAULT 'snmp',
+            host TEXT NOT NULL,
+            port INTEGER NOT NULL DEFAULT 161,
+            group_id TEXT,
+            snmp_community TEXT NOT NULL DEFAULT 'public',
+            username TEXT NOT NULL DEFAULT 'admin',
+            password TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
     let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN agent_version TEXT")
         .execute(pool)
         .await;
@@ -346,6 +403,82 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN mac_address TEXT")
         .execute(pool)
         .await;
+    let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN host_details TEXT")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE alert_rules ADD COLUMN remediation_script_id TEXT")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE alert_rules ADD COLUMN remediation_command TEXT")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE alert_rules ADD COLUMN site_id TEXT")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN site_id TEXT")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE enrollment_tokens ADD COLUMN site_id TEXT")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE network_devices ADD COLUMN site_id TEXT")
+        .execute(pool)
+        .await;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS sites (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL UNIQUE,
+            slug TEXT NOT NULL UNIQUE,
+            icon TEXT NOT NULL DEFAULT 'building',
+            client_info TEXT NOT NULL DEFAULT '',
+            subnet_cidr TEXT NOT NULL DEFAULT '',
+            notes TEXT NOT NULL DEFAULT '',
+            gateway_node_id TEXT,
+            created_at TEXT NOT NULL
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
+
+    // Migrate legacy node_groups into sites seamlessly (idempotent)
+    let _ = sqlx::query(
+        r#"
+        INSERT OR IGNORE INTO sites (id, name, slug, icon, client_info, subnet_cidr, notes, created_at)
+        SELECT id, name, LOWER(REPLACE(TRIM(name), ' ', '-')), icon, description, '', '', created_at
+        FROM node_groups
+        "#,
+    )
+    .execute(pool)
+    .await;
+    let _ = sqlx::query("UPDATE nodes SET site_id = group_id WHERE site_id IS NULL AND group_id IS NOT NULL")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("UPDATE network_devices SET site_id = group_id WHERE site_id IS NULL AND group_id IS NOT NULL")
+        .execute(pool)
+        .await;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS scheduled_jobs (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            cron_expr TEXT NOT NULL,
+            command TEXT NOT NULL,
+            script_id TEXT,
+            target_tags TEXT NOT NULL DEFAULT '[]',
+            target_node_ids TEXT NOT NULL DEFAULT '[]',
+            enabled INTEGER NOT NULL DEFAULT 1,
+            last_run_at TEXT,
+            last_status TEXT,
+            created_at TEXT NOT NULL
+        );
+        "#,
+    )
+    .execute(pool)
+    .await?;
 
     Ok(())
 }
@@ -1016,6 +1149,7 @@ pub async fn create_enrollment_token(
     max_uses: i64,
     ttl_hours: i64,
     default_tags: Vec<String>,
+    site_id: Option<Uuid>,
 ) -> anyhow::Result<EnrollmentTokenRecord> {
     let token = generate_token("prx_enroll");
     let expires_at = (Utc::now() + Duration::hours(ttl_hours.clamp(1, 24 * 365))).to_rfc3339();
@@ -1023,14 +1157,15 @@ pub async fn create_enrollment_token(
 
     sqlx::query(
         r#"
-        INSERT INTO enrollment_tokens (token, expires_at, max_uses, used_count, default_tags)
-        VALUES (?1, ?2, ?3, 0, ?4)
+        INSERT INTO enrollment_tokens (token, expires_at, max_uses, used_count, default_tags, site_id)
+        VALUES (?1, ?2, ?3, 0, ?4, ?5)
         "#,
     )
     .bind(&token)
     .bind(&expires_at)
     .bind(max_uses.clamp(1, 10000))
     .bind(tags_json)
+    .bind(site_id.map(|s| s.to_string()))
     .execute(pool)
     .await?;
 
@@ -1040,6 +1175,7 @@ pub async fn create_enrollment_token(
         max_uses,
         used_count: 0,
         default_tags,
+        site_id,
     })
 }
 
@@ -1048,7 +1184,7 @@ pub async fn list_enrollment_tokens(
 ) -> anyhow::Result<Vec<EnrollmentTokenRecord>> {
     let rows = sqlx::query(
         r#"
-        SELECT token, expires_at, max_uses, used_count, default_tags
+        SELECT token, expires_at, max_uses, used_count, default_tags, site_id
         FROM enrollment_tokens
         ORDER BY expires_at DESC
         "#,
@@ -1059,12 +1195,14 @@ pub async fn list_enrollment_tokens(
     let mut tokens = Vec::with_capacity(rows.len());
     for row in rows {
         let tags_json: String = row.try_get("default_tags")?;
+        let site_id_str: Option<String> = row.try_get("site_id").ok().flatten();
         tokens.push(EnrollmentTokenRecord {
             token: row.try_get("token")?,
             expires_at: row.try_get("expires_at")?,
             max_uses: row.try_get("max_uses")?,
             used_count: row.try_get("used_count")?,
             default_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+            site_id: site_id_str.and_then(|s| Uuid::parse_str(&s).ok()),
         });
     }
     Ok(tokens)
@@ -1101,7 +1239,7 @@ pub async fn enroll_node(
 
     let row = sqlx::query(
         r#"
-        SELECT expires_at, max_uses, used_count, default_tags
+        SELECT expires_at, max_uses, used_count, default_tags, site_id
         FROM enrollment_tokens
         WHERE token = ?1
         "#,
@@ -1118,6 +1256,7 @@ pub async fn enroll_node(
     let max_uses: i64 = row.try_get("max_uses")?;
     let used_count: i64 = row.try_get("used_count")?;
     let default_tags: String = row.try_get("default_tags")?;
+    let token_site_id: Option<String> = row.try_get("site_id").ok().flatten();
 
     if let Ok(expires_at) = DateTime::parse_from_rfc3339(&expires_at_str) {
         if expires_at.with_timezone(&Utc) <= Utc::now() {
@@ -1134,27 +1273,62 @@ pub async fn enroll_node(
         .execute(&mut *tx)
         .await?;
 
-    let node_id = Uuid::new_v4();
     let node_token = generate_token("prx_node");
     let token_hash = hash_token(&node_token);
     let now = Utc::now().to_rfc3339();
 
-    sqlx::query(
-        r#"
-        INSERT INTO nodes (id, hostname, os_info, arch, ip_address, tags, status, last_seen, token_hash)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'offline', ?7, ?8)
-        "#,
+    // Reuse existing node with the same hostname so manual re-enrollment never creates duplicates
+    // and preserves groups, tags, notes, and tunnel presets.
+    let existing_id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM nodes WHERE LOWER(hostname) = LOWER(?1) ORDER BY last_seen DESC LIMIT 1",
     )
-    .bind(node_id.to_string())
     .bind(&req.hostname)
-    .bind(&req.os_info)
-    .bind(&req.arch)
-    .bind(ip_address)
-    .bind(default_tags)
-    .bind(now)
-    .bind(token_hash)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+
+    let node_id = if let Some(id_str) = existing_id {
+        let parsed = Uuid::parse_str(&id_str).unwrap_or_else(|_| Uuid::new_v4());
+        sqlx::query(
+            r#"
+            UPDATE nodes
+            SET hostname = ?1, os_info = ?2, arch = ?3, ip_address = ?4,
+                status = 'offline', last_seen = ?5, token_hash = ?6, revoked = 0,
+                site_id = COALESCE(?7, site_id), group_id = COALESCE(?7, group_id)
+            WHERE id = ?8
+            "#,
+        )
+        .bind(&req.hostname)
+        .bind(&req.os_info)
+        .bind(&req.arch)
+        .bind(ip_address)
+        .bind(now)
+        .bind(token_hash)
+        .bind(token_site_id.as_deref())
+        .bind(parsed.to_string())
+        .execute(&mut *tx)
+        .await?;
+        parsed
+    } else {
+        let new_id = Uuid::new_v4();
+        sqlx::query(
+            r#"
+            INSERT INTO nodes (id, hostname, os_info, arch, ip_address, tags, status, last_seen, token_hash, site_id, group_id)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'offline', ?7, ?8, ?9, ?9)
+            "#,
+        )
+        .bind(new_id.to_string())
+        .bind(&req.hostname)
+        .bind(&req.os_info)
+        .bind(&req.arch)
+        .bind(ip_address)
+        .bind(default_tags)
+        .bind(now)
+        .bind(token_hash)
+        .bind(token_site_id.as_deref())
+        .execute(&mut *tx)
+        .await?;
+        new_id
+    };
 
     tx.commit().await?;
 
@@ -1162,6 +1336,13 @@ pub async fn enroll_node(
         node_id,
         node_token,
     })
+}
+
+pub async fn mark_all_nodes_offline(pool: &SqlitePool) -> anyhow::Result<()> {
+    sqlx::query("UPDATE nodes SET status = 'offline' WHERE status != 'offline'")
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub struct AuthenticatedNode {
@@ -1275,7 +1456,7 @@ pub async fn update_node_fields(
             .await?;
     }
     if let Some(gid) = group_id {
-        sqlx::query("UPDATE nodes SET group_id = ?1 WHERE id = ?2")
+        sqlx::query("UPDATE nodes SET group_id = ?1, site_id = ?1 WHERE id = ?2")
             .bind(gid.map(|u| u.to_string()))
             .bind(node_id.to_string())
             .execute(pool)
@@ -1338,11 +1519,25 @@ pub async fn set_node_maintenance(
     Ok(res.rows_affected() > 0)
 }
 
+pub async fn update_node_host_details(
+    pool: &SqlitePool,
+    node_id: Uuid,
+    details: &HostDetails,
+) -> anyhow::Result<()> {
+    let json = serde_json::to_string(details)?;
+    sqlx::query("UPDATE nodes SET host_details = ?1 WHERE id = ?2")
+        .bind(json)
+        .bind(node_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
     let rows = sqlx::query(
         r#"
         SELECT id, hostname, os_info, arch, ip_address, tags, status, last_seen, maintenance_until,
-               agent_version, group_id, notes, tunnel_presets, mac_address
+               agent_version, group_id, site_id, notes, tunnel_presets, mac_address, host_details
         FROM nodes
         ORDER BY hostname ASC
         "#,
@@ -1356,12 +1551,20 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
         let tags_json: String = row.try_get("tags")?;
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
         let group_id_str: Option<String> = row.try_get("group_id").ok().flatten();
-        let group_id = group_id_str.and_then(|s| Uuid::parse_str(&s).ok());
+        let site_id_str: Option<String> = row.try_get("site_id").ok().flatten();
+        let site_id = site_id_str
+            .or_else(|| group_id_str.clone())
+            .and_then(|s| Uuid::parse_str(&s).ok());
+        let group_id = site_id;
         let presets_json: String = row
             .try_get::<String, _>("tunnel_presets")
             .unwrap_or_else(|_| "[]".to_string());
         let tunnel_presets: Vec<TunnelPreset> =
             serde_json::from_str(&presets_json).unwrap_or_default();
+        let details_json: Option<String> = row.try_get("host_details").ok().flatten();
+        let host_details: Option<HostDetails> = details_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok());
 
         nodes.push(NodeSummary {
             id: Uuid::parse_str(&id_str)?,
@@ -1375,9 +1578,11 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
             maintenance_until: row.try_get("maintenance_until")?,
             agent_version: row.try_get("agent_version").ok().flatten(),
             group_id,
+            site_id,
             notes: row.try_get::<String, _>("notes").unwrap_or_default(),
             tunnel_presets,
             mac_address: row.try_get("mac_address").ok().flatten(),
+            host_details,
             telemetry: None,
         });
     }
@@ -1425,18 +1630,35 @@ pub async fn finish_terminal_session(pool: &SqlitePool, session_id: Uuid) -> any
 
 pub async fn list_terminal_sessions(
     pool: &SqlitePool,
+    site_id: Option<Uuid>,
 ) -> anyhow::Result<Vec<TerminalSessionSummary>> {
-    let rows = sqlx::query(
-        r#"
-        SELECT ts.id, ts.node_id, n.hostname, ts.user_id, ts.started_at, ts.ended_at, ts.recording_path, ts.pinned
-        FROM terminal_sessions ts
-        LEFT JOIN nodes n ON n.id = ts.node_id
-        ORDER BY ts.pinned DESC, ts.started_at DESC
-        LIMIT 200
-        "#,
-    )
-    .fetch_all(pool)
-    .await?;
+    let rows = if let Some(sid) = site_id {
+        sqlx::query(
+            r#"
+            SELECT ts.id, ts.node_id, n.hostname, ts.user_id, ts.started_at, ts.ended_at, ts.recording_path, ts.pinned
+            FROM terminal_sessions ts
+            JOIN nodes n ON n.id = ts.node_id
+            WHERE COALESCE(n.site_id, n.group_id) = ?1
+            ORDER BY ts.pinned DESC, ts.started_at DESC
+            LIMIT 200
+            "#,
+        )
+        .bind(sid.to_string())
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query(
+            r#"
+            SELECT ts.id, ts.node_id, n.hostname, ts.user_id, ts.started_at, ts.ended_at, ts.recording_path, ts.pinned
+            FROM terminal_sessions ts
+            LEFT JOIN nodes n ON n.id = ts.node_id
+            ORDER BY ts.pinned DESC, ts.started_at DESC
+            LIMIT 200
+            "#,
+        )
+        .fetch_all(pool)
+        .await?
+    };
 
     let mut sessions = Vec::with_capacity(rows.len());
     for row in rows {
@@ -1673,6 +1895,7 @@ pub async fn list_script_runs(pool: &SqlitePool) -> anyhow::Result<Vec<ScriptRun
 // Alert Rules & SSH Key Store
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 pub async fn create_alert_rule(
     pool: &SqlitePool,
     name: &str,
@@ -1680,13 +1903,21 @@ pub async fn create_alert_rule(
     threshold: f64,
     webhook_url: &str,
     webhook_type: &str,
+    site_id: Option<Uuid>,
+    remediation_script_id: Option<Uuid>,
+    remediation_command: Option<&str>,
 ) -> anyhow::Result<AlertRuleRecord> {
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
+    let rem_cmd = remediation_command
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
     sqlx::query(
         r#"
-        INSERT INTO alert_rules (id, name, metric, threshold, webhook_url, webhook_type, enabled, created_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)
+        INSERT INTO alert_rules (id, name, metric, threshold, webhook_url, webhook_type, enabled, site_id, remediation_script_id, remediation_command, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, ?9, ?10)
         "#,
     )
     .bind(id.to_string())
@@ -1695,6 +1926,9 @@ pub async fn create_alert_rule(
     .bind(threshold)
     .bind(webhook_url)
     .bind(webhook_type)
+    .bind(site_id.map(|u| u.to_string()))
+    .bind(remediation_script_id.map(|u| u.to_string()))
+    .bind(rem_cmd.as_deref())
     .bind(&now)
     .execute(pool)
     .await?;
@@ -1707,13 +1941,16 @@ pub async fn create_alert_rule(
         webhook_url: webhook_url.to_string(),
         webhook_type: webhook_type.to_string(),
         enabled: true,
+        site_id,
+        remediation_script_id,
+        remediation_command: rem_cmd,
         created_at: now,
     })
 }
 
 pub async fn list_alert_rules(pool: &SqlitePool) -> anyhow::Result<Vec<AlertRuleRecord>> {
     let rows = sqlx::query(
-        "SELECT id, name, metric, threshold, webhook_url, webhook_type, enabled, created_at FROM alert_rules ORDER BY created_at DESC",
+        "SELECT id, name, metric, threshold, webhook_url, webhook_type, enabled, site_id, remediation_script_id, remediation_command, created_at FROM alert_rules ORDER BY created_at DESC",
     )
     .fetch_all(pool)
     .await?;
@@ -1722,6 +1959,8 @@ pub async fn list_alert_rules(pool: &SqlitePool) -> anyhow::Result<Vec<AlertRule
     for row in rows {
         let id_str: String = row.try_get("id")?;
         let enabled_int: i64 = row.try_get("enabled")?;
+        let site_id_str: Option<String> = row.try_get("site_id").ok().flatten();
+        let rem_sid: Option<String> = row.try_get("remediation_script_id").ok().flatten();
         rules.push(AlertRuleRecord {
             id: Uuid::parse_str(&id_str)?,
             name: row.try_get("name")?,
@@ -1730,6 +1969,9 @@ pub async fn list_alert_rules(pool: &SqlitePool) -> anyhow::Result<Vec<AlertRule
             webhook_url: row.try_get("webhook_url")?,
             webhook_type: row.try_get("webhook_type")?,
             enabled: enabled_int != 0,
+            site_id: site_id_str.and_then(|s| Uuid::parse_str(&s).ok()),
+            remediation_script_id: rem_sid.and_then(|s| Uuid::parse_str(&s).ok()),
+            remediation_command: row.try_get("remediation_command").ok().flatten(),
             created_at: row.try_get("created_at")?,
         });
     }
@@ -1820,111 +2062,201 @@ pub async fn delete_ssh_key(pool: &SqlitePool, key_id: Uuid) -> anyhow::Result<b
 }
 
 // ---------------------------------------------------------------------------
-// Node Groups / Sites
+// Multi-Tenant Sites / Workspaces
 // ---------------------------------------------------------------------------
 
-pub async fn list_groups(pool: &SqlitePool) -> anyhow::Result<Vec<NodeGroup>> {
+pub fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.trim().to_lowercase().chars() {
+        let mapped = match ch {
+            'ä' => "ae",
+            'ö' => "oe",
+            'ü' => "ue",
+            'ß' => "ss",
+            _ => "",
+        };
+        if !mapped.is_empty() {
+            out.push_str(mapped);
+            prev_dash = false;
+        } else if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("site-{}", &Uuid::new_v4().to_string()[..6])
+    } else {
+        trimmed
+    }
+}
+
+pub async fn list_sites(pool: &SqlitePool) -> anyhow::Result<Vec<SiteSummary>> {
     let rows = sqlx::query(
-        "SELECT id, name, description, icon, color, created_at FROM node_groups ORDER BY name ASC",
+        r#"
+        SELECT id, name, slug, icon, client_info, subnet_cidr, notes, gateway_node_id, created_at
+        FROM sites
+        ORDER BY name ASC
+        "#,
     )
     .fetch_all(pool)
     .await?;
 
-    let mut groups = Vec::with_capacity(rows.len());
+    let mut sites = Vec::with_capacity(rows.len());
     for row in rows {
         let id_str: String = row.try_get("id")?;
-        groups.push(NodeGroup {
+        let gw_str: Option<String> = row.try_get("gateway_node_id").ok().flatten();
+        sites.push(SiteSummary {
             id: Uuid::parse_str(&id_str)?,
             name: row.try_get("name")?,
-            description: row.try_get("description")?,
+            slug: row.try_get("slug")?,
             icon: row.try_get("icon")?,
-            color: row.try_get("color")?,
+            client_info: row.try_get("client_info")?,
+            subnet_cidr: row.try_get("subnet_cidr")?,
+            notes: row.try_get("notes")?,
+            gateway_node_id: gw_str.and_then(|s| Uuid::parse_str(&s).ok()),
             created_at: row.try_get("created_at")?,
+            total_nodes: 0,
+            online_nodes: 0,
+            avg_cpu: 0.0,
+            firing_alerts: 0,
+            total_network_devices: 0,
+            online_network_devices: 0,
+            health_score: 100,
         });
     }
-    Ok(groups)
+    Ok(sites)
 }
 
-pub async fn create_group(
+#[allow(clippy::too_many_arguments)]
+pub async fn create_site(
     pool: &SqlitePool,
     name: &str,
-    description: &str,
+    slug: Option<&str>,
     icon: &str,
-    color: &str,
-) -> anyhow::Result<NodeGroup> {
+    client_info: &str,
+    subnet_cidr: &str,
+    notes: &str,
+    gateway_node_id: Option<Uuid>,
+) -> anyhow::Result<SiteSummary> {
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     let clean_name = name.trim();
-    let clean_desc = description.trim();
-    let clean_icon = if icon.trim().is_empty() { "server" } else { icon.trim() };
-    let clean_color = if color.trim().is_empty() { "primary" } else { color.trim() };
+    let clean_slug = slug
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(slugify)
+        .unwrap_or_else(|| slugify(clean_name));
+    let clean_icon = if icon.trim().is_empty() { "building" } else { icon.trim() };
 
     sqlx::query(
         r#"
-        INSERT INTO node_groups (id, name, description, icon, color, created_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        INSERT INTO sites (id, name, slug, icon, client_info, subnet_cidr, notes, gateway_node_id, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         "#,
     )
     .bind(id.to_string())
     .bind(clean_name)
-    .bind(clean_desc)
+    .bind(&clean_slug)
     .bind(clean_icon)
-    .bind(clean_color)
+    .bind(client_info.trim())
+    .bind(subnet_cidr.trim())
+    .bind(notes)
+    .bind(gateway_node_id.map(|g| g.to_string()))
     .bind(&now)
     .execute(pool)
     .await?;
 
-    Ok(NodeGroup {
+    Ok(SiteSummary {
         id,
         name: clean_name.to_string(),
-        description: clean_desc.to_string(),
+        slug: clean_slug,
         icon: clean_icon.to_string(),
-        color: clean_color.to_string(),
+        client_info: client_info.trim().to_string(),
+        subnet_cidr: subnet_cidr.trim().to_string(),
+        notes: notes.to_string(),
+        gateway_node_id,
         created_at: now,
+        total_nodes: 0,
+        online_nodes: 0,
+        avg_cpu: 0.0,
+        firing_alerts: 0,
+        total_network_devices: 0,
+        online_network_devices: 0,
+        health_score: 100,
     })
 }
 
-pub async fn update_group(
+#[allow(clippy::too_many_arguments)]
+pub async fn update_site(
     pool: &SqlitePool,
-    group_id: Uuid,
+    site_id: Uuid,
     name: Option<&str>,
-    description: Option<&str>,
+    slug: Option<&str>,
     icon: Option<&str>,
-    color: Option<&str>,
+    client_info: Option<&str>,
+    subnet_cidr: Option<&str>,
+    notes: Option<&str>,
+    gateway_node_id: Option<Option<Uuid>>,
 ) -> anyhow::Result<bool> {
-    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM node_groups WHERE id = ?1")
-        .bind(group_id.to_string())
+    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM sites WHERE id = ?1")
+        .bind(site_id.to_string())
         .fetch_optional(pool)
         .await?;
     if exists.is_none() {
         return Ok(false);
     }
 
-    if let Some(n) = name {
-        sqlx::query("UPDATE node_groups SET name = ?1 WHERE id = ?2")
-            .bind(n.trim())
-            .bind(group_id.to_string())
+    if let Some(v) = name {
+        sqlx::query("UPDATE sites SET name = ?1 WHERE id = ?2")
+            .bind(v.trim())
+            .bind(site_id.to_string())
             .execute(pool)
             .await?;
     }
-    if let Some(d) = description {
-        sqlx::query("UPDATE node_groups SET description = ?1 WHERE id = ?2")
-            .bind(d.trim())
-            .bind(group_id.to_string())
+    if let Some(v) = slug {
+        sqlx::query("UPDATE sites SET slug = ?1 WHERE id = ?2")
+            .bind(slugify(v))
+            .bind(site_id.to_string())
             .execute(pool)
             .await?;
     }
-    if let Some(i) = icon {
-        sqlx::query("UPDATE node_groups SET icon = ?1 WHERE id = ?2")
-            .bind(i.trim())
-            .bind(group_id.to_string())
+    if let Some(v) = icon {
+        sqlx::query("UPDATE sites SET icon = ?1 WHERE id = ?2")
+            .bind(v.trim())
+            .bind(site_id.to_string())
             .execute(pool)
             .await?;
     }
-    if let Some(c) = color {
-        sqlx::query("UPDATE node_groups SET color = ?1 WHERE id = ?2")
-            .bind(c.trim())
-            .bind(group_id.to_string())
+    if let Some(v) = client_info {
+        sqlx::query("UPDATE sites SET client_info = ?1 WHERE id = ?2")
+            .bind(v.trim())
+            .bind(site_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(v) = subnet_cidr {
+        sqlx::query("UPDATE sites SET subnet_cidr = ?1 WHERE id = ?2")
+            .bind(v.trim())
+            .bind(site_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(v) = notes {
+        sqlx::query("UPDATE sites SET notes = ?1 WHERE id = ?2")
+            .bind(v)
+            .bind(site_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(gw) = gateway_node_id {
+        sqlx::query("UPDATE sites SET gateway_node_id = ?1 WHERE id = ?2")
+            .bind(gw.map(|g| g.to_string()))
+            .bind(site_id.to_string())
             .execute(pool)
             .await?;
     }
@@ -1932,13 +2264,364 @@ pub async fn update_group(
     Ok(true)
 }
 
-pub async fn delete_group(pool: &SqlitePool, group_id: Uuid) -> anyhow::Result<bool> {
-    let _ = sqlx::query("UPDATE nodes SET group_id = NULL WHERE group_id = ?1")
-        .bind(group_id.to_string())
+pub async fn delete_site(pool: &SqlitePool, site_id: Uuid) -> anyhow::Result<bool> {
+    let sid = site_id.to_string();
+    let _ = sqlx::query("UPDATE nodes SET site_id = NULL, group_id = NULL WHERE site_id = ?1 OR group_id = ?1")
+        .bind(&sid)
         .execute(pool)
         .await;
-    let res = sqlx::query("DELETE FROM node_groups WHERE id = ?1")
-        .bind(group_id.to_string())
+    let _ = sqlx::query("UPDATE network_devices SET site_id = NULL, group_id = NULL WHERE site_id = ?1 OR group_id = ?1")
+        .bind(&sid)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("UPDATE alert_rules SET site_id = NULL WHERE site_id = ?1")
+        .bind(&sid)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("UPDATE enrollment_tokens SET site_id = NULL WHERE site_id = ?1")
+        .bind(&sid)
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM node_groups WHERE id = ?1")
+        .bind(&sid)
+        .execute(pool)
+        .await;
+    let res = sqlx::query("DELETE FROM sites WHERE id = ?1")
+        .bind(&sid)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Agentless Network Devices (SNMP / TP-Link Easy Smart)
+// ---------------------------------------------------------------------------
+
+pub async fn list_network_devices(pool: &SqlitePool) -> anyhow::Result<Vec<NetworkDeviceRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, name, device_type, host, port, group_id, site_id, snmp_community, username, password, notes, created_at
+        FROM network_devices
+        ORDER BY name ASC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut list = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id_str: String = row.try_get("id")?;
+        let gid_str: Option<String> = row.try_get("group_id").ok().flatten();
+        let sid_str: Option<String> = row.try_get("site_id").ok().flatten();
+        let site_id = sid_str
+            .or_else(|| gid_str.clone())
+            .and_then(|s| Uuid::parse_str(&s).ok());
+        let port_i64: i64 = row.try_get("port")?;
+        let password: String = row.try_get("password")?;
+        let has_password = !password.is_empty();
+        list.push(NetworkDeviceRecord {
+            id: Uuid::parse_str(&id_str)?,
+            name: row.try_get("name")?,
+            device_type: row.try_get("device_type")?,
+            host: row.try_get("host")?,
+            port: port_i64.clamp(1, 65535) as u16,
+            group_id: site_id,
+            site_id,
+            snmp_community: row.try_get("snmp_community")?,
+            username: row.try_get("username")?,
+            password,
+            has_password,
+            notes: row.try_get("notes")?,
+            created_at: row.try_get("created_at")?,
+        });
+    }
+    Ok(list)
+}
+
+pub async fn get_network_device(
+    pool: &SqlitePool,
+    device_id: Uuid,
+) -> anyhow::Result<Option<NetworkDeviceRecord>> {
+    let all = list_network_devices(pool).await?;
+    Ok(all.into_iter().find(|d| d.id == device_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_network_device(
+    pool: &SqlitePool,
+    name: &str,
+    device_type: &str,
+    host: &str,
+    port: u16,
+    group_id: Option<Uuid>,
+    snmp_community: &str,
+    username: &str,
+    password: &str,
+    notes: &str,
+) -> anyhow::Result<NetworkDeviceRecord> {
+    let id = Uuid::new_v4();
+    let now = Utc::now().to_rfc3339();
+    let dtype = if device_type == "tplink_sg108e" {
+        "tplink_sg108e"
+    } else {
+        "snmp"
+    };
+    let comm = if snmp_community.trim().is_empty() {
+        "public"
+    } else {
+        snmp_community.trim()
+    };
+    let uname = if username.trim().is_empty() {
+        "admin"
+    } else {
+        username.trim()
+    };
+
+    sqlx::query(
+        r#"
+        INSERT INTO network_devices
+            (id, name, device_type, host, port, group_id, site_id, snmp_community, username, password, notes, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11)
+        "#,
+    )
+    .bind(id.to_string())
+    .bind(name.trim())
+    .bind(dtype)
+    .bind(host.trim())
+    .bind(port as i64)
+    .bind(group_id.map(|g| g.to_string()))
+    .bind(comm)
+    .bind(uname)
+    .bind(password)
+    .bind(notes)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    Ok(NetworkDeviceRecord {
+        id,
+        name: name.trim().to_string(),
+        device_type: dtype.to_string(),
+        host: host.trim().to_string(),
+        port,
+        group_id,
+        site_id: group_id,
+        snmp_community: comm.to_string(),
+        username: uname.to_string(),
+        password: password.to_string(),
+        has_password: !password.is_empty(),
+        notes: notes.to_string(),
+        created_at: now,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_network_device(
+    pool: &SqlitePool,
+    device_id: Uuid,
+    name: Option<&str>,
+    host: Option<&str>,
+    port: Option<u16>,
+    group_id: Option<Option<Uuid>>,
+    snmp_community: Option<&str>,
+    username: Option<&str>,
+    password: Option<&str>,
+    notes: Option<&str>,
+) -> anyhow::Result<bool> {
+    let exists: Option<String> = sqlx::query_scalar("SELECT id FROM network_devices WHERE id = ?1")
+        .bind(device_id.to_string())
+        .fetch_optional(pool)
+        .await?;
+    if exists.is_none() {
+        return Ok(false);
+    }
+
+    if let Some(v) = name {
+        sqlx::query("UPDATE network_devices SET name = ?1 WHERE id = ?2")
+            .bind(v.trim())
+            .bind(device_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(v) = host {
+        sqlx::query("UPDATE network_devices SET host = ?1 WHERE id = ?2")
+            .bind(v.trim())
+            .bind(device_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(v) = port {
+        sqlx::query("UPDATE network_devices SET port = ?1 WHERE id = ?2")
+            .bind(v as i64)
+            .bind(device_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(gid) = group_id {
+        sqlx::query("UPDATE network_devices SET group_id = ?1, site_id = ?1 WHERE id = ?2")
+            .bind(gid.map(|g| g.to_string()))
+            .bind(device_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(v) = snmp_community {
+        sqlx::query("UPDATE network_devices SET snmp_community = ?1 WHERE id = ?2")
+            .bind(v.trim())
+            .bind(device_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(v) = username {
+        sqlx::query("UPDATE network_devices SET username = ?1 WHERE id = ?2")
+            .bind(v.trim())
+            .bind(device_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(v) = password {
+        sqlx::query("UPDATE network_devices SET password = ?1 WHERE id = ?2")
+            .bind(v)
+            .bind(device_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+    if let Some(v) = notes {
+        sqlx::query("UPDATE network_devices SET notes = ?1 WHERE id = ?2")
+            .bind(v)
+            .bind(device_id.to_string())
+            .execute(pool)
+            .await?;
+    }
+
+    Ok(true)
+}
+
+pub async fn delete_network_device(pool: &SqlitePool, device_id: Uuid) -> anyhow::Result<bool> {
+    let res = sqlx::query("DELETE FROM network_devices WHERE id = ?1")
+        .bind(device_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled Cron Jobs
+// ---------------------------------------------------------------------------
+
+pub async fn list_scheduled_jobs(pool: &SqlitePool) -> anyhow::Result<Vec<ScheduledJobRecord>> {
+    let rows = sqlx::query(
+        r#"
+        SELECT id, name, cron_expr, command, script_id, target_tags, target_node_ids,
+               enabled, last_run_at, last_status, created_at
+        FROM scheduled_jobs
+        ORDER BY created_at DESC
+        "#,
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut jobs = Vec::with_capacity(rows.len());
+    for row in rows {
+        let id_str: String = row.try_get("id")?;
+        let sid_str: Option<String> = row.try_get("script_id").ok().flatten();
+        let tags_json: String = row.try_get("target_tags")?;
+        let nids_json: String = row.try_get("target_node_ids")?;
+        let enabled_int: i64 = row.try_get("enabled")?;
+        jobs.push(ScheduledJobRecord {
+            id: Uuid::parse_str(&id_str)?,
+            name: row.try_get("name")?,
+            cron_expr: row.try_get("cron_expr")?,
+            command: row.try_get("command")?,
+            script_id: sid_str.and_then(|s| Uuid::parse_str(&s).ok()),
+            target_tags: serde_json::from_str(&tags_json).unwrap_or_default(),
+            target_node_ids: serde_json::from_str(&nids_json).unwrap_or_default(),
+            enabled: enabled_int != 0,
+            last_run_at: row.try_get("last_run_at")?,
+            last_status: row.try_get("last_status")?,
+            created_at: row.try_get("created_at")?,
+        });
+    }
+    Ok(jobs)
+}
+
+pub async fn create_scheduled_job(
+    pool: &SqlitePool,
+    name: &str,
+    cron_expr: &str,
+    command: &str,
+    script_id: Option<Uuid>,
+    target_tags: &[String],
+    target_node_ids: &[String],
+) -> anyhow::Result<ScheduledJobRecord> {
+    let id = Uuid::new_v4();
+    let now = Utc::now().to_rfc3339();
+    let tags_json = serde_json::to_string(target_tags)?;
+    let nids_json = serde_json::to_string(target_node_ids)?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO scheduled_jobs
+            (id, name, cron_expr, command, script_id, target_tags, target_node_ids, enabled, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
+        "#,
+    )
+    .bind(id.to_string())
+    .bind(name.trim())
+    .bind(cron_expr.trim())
+    .bind(command)
+    .bind(script_id.map(|u| u.to_string()))
+    .bind(tags_json)
+    .bind(nids_json)
+    .bind(&now)
+    .execute(pool)
+    .await?;
+
+    Ok(ScheduledJobRecord {
+        id,
+        name: name.trim().to_string(),
+        cron_expr: cron_expr.trim().to_string(),
+        command: command.to_string(),
+        script_id,
+        target_tags: target_tags.to_vec(),
+        target_node_ids: target_node_ids.to_vec(),
+        enabled: true,
+        last_run_at: None,
+        last_status: None,
+        created_at: now,
+    })
+}
+
+pub async fn set_scheduled_job_enabled(
+    pool: &SqlitePool,
+    job_id: Uuid,
+    enabled: bool,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query("UPDATE scheduled_jobs SET enabled = ?1 WHERE id = ?2")
+        .bind(if enabled { 1i64 } else { 0i64 })
+        .bind(job_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn record_scheduled_job_run(
+    pool: &SqlitePool,
+    job_id: Uuid,
+    status: &str,
+) -> anyhow::Result<()> {
+    let now = Utc::now().to_rfc3339();
+    sqlx::query("UPDATE scheduled_jobs SET last_run_at = ?1, last_status = ?2 WHERE id = ?3")
+        .bind(now)
+        .bind(status)
+        .bind(job_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_scheduled_job(pool: &SqlitePool, job_id: Uuid) -> anyhow::Result<bool> {
+    let res = sqlx::query("DELETE FROM scheduled_jobs WHERE id = ?1")
+        .bind(job_id.to_string())
         .execute(pool)
         .await?;
     Ok(res.rows_affected() > 0)

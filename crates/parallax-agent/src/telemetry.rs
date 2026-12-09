@@ -104,3 +104,21 @@ pub fn host_metadata() -> (String, String, String) {
     let arch = std::env::consts::ARCH.to_string();
     (hostname, os_info, arch)
 }
+
+/// Detect the host's primary non-loopback LAN IPv4 address using the OS routing table
+/// (no network packets are transmitted by UDP `connect`).
+pub fn detect_local_ip() -> Option<String> {
+    for probe in ["1.1.1.1:80", "192.168.1.1:80", "10.0.0.1:80"] {
+        if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            if sock.connect(probe).is_ok() {
+                if let Ok(addr) = sock.local_addr() {
+                    let ip = addr.ip();
+                    if !ip.is_loopback() && !ip.is_unspecified() {
+                        return Some(ip.to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
