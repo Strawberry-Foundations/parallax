@@ -9,6 +9,7 @@ pub enum StreamKind {
     Pty = 2,
     Tunnel = 3,
     FileTransfer = 4,
+    Desktop = 5,
 }
 
 /// First frame sent by the server on any server-initiated yamux stream so the
@@ -35,6 +36,21 @@ pub enum StreamOpenHeader {
     },
     Tunnel(TunnelRequest),
     FileTransfer,
+    /// Native MeshCentral-style remote desktop stream (JPEG frames + input events).
+    Desktop {
+        #[serde(default = "default_desktop_quality")]
+        quality: u8,
+        #[serde(default = "default_desktop_fps")]
+        fps: u8,
+    },
+}
+
+fn default_desktop_quality() -> u8 {
+    65
+}
+
+fn default_desktop_fps() -> u8 {
+    6
 }
 
 /// Handshake response sent by the agent after receiving `StreamOpenHeader`.
@@ -457,6 +473,30 @@ pub struct TunnelRequest {
 pub struct PtyResize {
     pub cols: u16,
     pub rows: u16,
+}
+
+/// Input/control events sent from browser -> server -> agent on a `StreamOpenHeader::Desktop` stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DesktopInput {
+    MouseMove { x: f32, y: f32 },
+    MouseButton { button: u8, down: bool, x: f32, y: f32 },
+    MouseWheel { dx: i16, dy: i16 },
+    Key { key: String, code: String, down: bool },
+    Settings { quality: u8, fps: u8 },
+}
+
+/// Metadata sent by the agent on a `StreamOpenHeader::Desktop` stream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DesktopServerEvent {
+    Info {
+        backend: String,
+        input_backend: String,
+    },
+    Error {
+        message: String,
+    },
 }
 
 /// File manager request sent over a `StreamOpenHeader::FileTransfer` yamux stream.

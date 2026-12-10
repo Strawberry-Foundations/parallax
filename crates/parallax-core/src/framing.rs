@@ -287,3 +287,88 @@ where
         ))),
     }
 }
+
+/// Binary framing for agent-to-server native desktop stream (JPEG frames + JSON events).
+#[derive(Debug, Clone)]
+pub enum DesktopWireFrame {
+    /// Raw JPEG image bytes.
+    Jpeg(Vec<u8>),
+    /// UTF-8 JSON-serialized `DesktopServerEvent`.
+    Event(String),
+}
+
+const DESKTOP_TAG_JPEG: u8 = 0x10;
+const DESKTOP_TAG_EVENT: u8 = 0x11;
+const MAX_DESKTOP_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+pub async fn write_desktop_frame<W>(
+    writer: &mut W,
+    frame: &DesktopWireFrame,
+) -> Result<(), ProtocolError>
+where
+    W: AsyncWrite + Unpin,
+{
+    let (tag, bytes): (u8, &[u8]) = match frame {
+        DesktopWireFrame::Jpeg(b) => (DESKTOP_TAG_JPEG, b.as_slice()),
+        DesktopWireFrame::Event(s) => (DESKTOP_TAG_EVENT, s.as_bytes()),
+    };
+    if bytes.len() > MAX_DESKTOP_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            size: bytes.len(),
+            max: MAX_DESKTOP_FRAME_BYTES,
+        });
+    }
+    let mut header = [0u8; 5];
+    header[0] = tag;
+    header[1..5].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+    writer.write_all(&header).await?;
+    writer.write_all(bytes).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read_desktop_frame<R>(
+    reader: &mut R,
+) -> Result<Option<DesktopWireFrame>, ProtocolError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut tag = [0u8; 1];
+    let n = reader.read(&mut tag).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    let mut len_buf = [0u8; 4];
+    reader.read_exact(&mut len_buf).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            ProtocolError::UnexpectedEof
+        } else {
+            ProtocolError::Io(e)
+        }
+    })?;
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > MAX_DESKTOP_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            size: len,
+            max: MAX_DESKTOP_FRAME_BYTES,
+        });
+    }
+    let mut data = vec![0u8; len];
+    reader.read_exact(&mut data).await.map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            ProtocolError::UnexpectedEof
+        } else {
+            ProtocolError::Io(e)
+        }
+    })?;
+    match tag[0] {
+        DESKTOP_TAG_JPEG => Ok(Some(DesktopWireFrame::Jpeg(data))),
+        DESKTOP_TAG_EVENT => Ok(Some(DesktopWireFrame::Event(
+            String::from_utf8_lossy(&data).into_owned(),
+        ))),
+        other => Err(ProtocolError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unknown desktop frame tag: {other:#x}"),
+        ))),
+    }
+}

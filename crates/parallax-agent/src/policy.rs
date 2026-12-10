@@ -68,6 +68,7 @@ pub struct ScriptsPolicy {
 pub struct FeaturesPolicy {
     pub file_manager: bool,
     pub tunnels: bool,
+    pub remote_desktop: bool,
     pub processes_and_services: bool,
     pub containers: bool,
     pub power: bool,
@@ -111,6 +112,7 @@ impl AgentPolicy {
             features: FeaturesPolicy {
                 file_manager: true,
                 tunnels: true,
+                remote_desktop: true,
                 processes_and_services: true,
                 containers: true,
                 power: true,
@@ -144,6 +146,7 @@ impl AgentPolicy {
             features: FeaturesPolicy {
                 file_manager: false,
                 tunnels: false,
+                remote_desktop: false,
                 processes_and_services: false,
                 containers: false,
                 power: false,
@@ -160,6 +163,7 @@ impl AgentPolicy {
         let mut features = BTreeMap::new();
         features.insert("file_manager".to_string(), self.features.file_manager);
         features.insert("tunnels".to_string(), self.features.tunnels);
+        features.insert("remote_desktop".to_string(), self.features.remote_desktop);
         features.insert(
             "processes_and_services".to_string(),
             self.features.processes_and_services,
@@ -221,6 +225,7 @@ struct RawScripts {
 struct RawFeatures {
     file_manager: Option<bool>,
     tunnels: Option<bool>,
+    remote_desktop: Option<bool>,
     processes_and_services: Option<bool>,
     containers: Option<bool>,
     power: Option<bool>,
@@ -392,6 +397,10 @@ pub fn parse_policy_str(raw_text: &str, source: String) -> Result<AgentPolicy, S
                 .file_manager
                 .unwrap_or(defaults.features.file_manager),
             tunnels: parsed.features.tunnels.unwrap_or(defaults.features.tunnels),
+            remote_desktop: parsed
+                .features
+                .remote_desktop
+                .unwrap_or(defaults.features.remote_desktop),
             processes_and_services: parsed
                 .features
                 .processes_and_services
@@ -449,6 +458,7 @@ trusted_keys = []
 [features]
 file_manager = true
 tunnels = true
+remote_desktop = true
 processes_and_services = true
 containers = true
 power = true

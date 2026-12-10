@@ -1,4 +1,5 @@
 mod containers;
+mod desktop;
 mod discovery;
 mod files;
 mod log_buffer;
@@ -269,6 +270,9 @@ async fn dispatch_inbound_stream(
                 return;
             }
             files::handle_file_stream(stream).await;
+        }
+        StreamOpenHeader::Desktop { quality, fps } => {
+            desktop::handle_desktop_stream(stream, quality, fps, pol.features.remote_desktop).await;
         }
     }
 }

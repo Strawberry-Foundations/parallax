@@ -13,11 +13,11 @@ use axum::{Json, Router};
 use chrono::Utc;
 use futures_util::{AsyncReadExt, SinkExt, StreamExt};
 use parallax_core::{
-    read_control_message, read_json_frame, read_pty_output_frame, write_control_message,
-    write_json_frame, write_pty_frame, ControlMessage, EnrollRequest, FileRequest, FileResponse,
-    PtyFrame, PtyOutputFrame, PtyResize, ScriptRunRecord, StreamOpenAck, StreamOpenHeader,
-    TunnelPreset, TunnelRequest, WsByteStream, YamuxSession, MAX_CONTROL_FRAME_BYTES,
-    MAX_FILE_FRAME_BYTES,
+    read_control_message, read_desktop_frame, read_json_frame, read_pty_output_frame,
+    write_control_message, write_json_frame, write_pty_frame, ControlMessage, DesktopInput,
+    DesktopWireFrame, EnrollRequest, FileRequest, FileResponse, PtyFrame, PtyOutputFrame,
+    PtyResize, ScriptRunRecord, StreamOpenAck, StreamOpenHeader, TunnelPreset, TunnelRequest,
+    WsByteStream, YamuxSession, MAX_CONTROL_FRAME_BYTES, MAX_FILE_FRAME_BYTES,
 };
 use rust_embed::Embed;
 use serde::Deserialize;
@@ -258,6 +258,7 @@ pub fn router(state: AppState) -> Router {
         .route("/ws/client/terminal/{node_id}", get(ws_terminal_handler))
         .route("/ws/client/tunnel/{node_id}", get(ws_tunnel_handler))
         .route("/ws/client/vnc/{node_id}", get(ws_vnc_handler))
+        .route("/ws/client/desktop/{node_id}", get(ws_desktop_handler))
         // Embedded React + Vite SPA
         .fallback(serve_spa)
         .with_state(state)
@@ -3776,6 +3777,176 @@ async fn ws_vnc_handler(
             client_ip,
         )
     })
+}
+
+#[derive(Deserialize)]
+struct DesktopQuery {
+    quality: Option<u8>,
+    fps: Option<u8>,
+}
+
+async fn ws_desktop_handler(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+    Query(query): Query<DesktopQuery>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let agent = state.agents.read().await.get(&node_id).cloned();
+    let Some(agent) = agent else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline or unknown" })),
+        )
+            .into_response();
+    };
+    let quality = query.quality.unwrap_or(65).clamp(25, 95);
+    let fps = query.fps.unwrap_or(6).clamp(1, 20);
+    let ip = peer_addr.ip().to_string();
+
+    db::write_audit_log(
+        &state.db,
+        Some(user.id),
+        &user.username,
+        "desktop.open",
+        &node_id.to_string(),
+        Some(&ip),
+        &format!("hostname={} quality={} fps={}", agent.hostname, quality, fps),
+    )
+    .await;
+
+    ws.on_upgrade(move |socket| handle_desktop_ws(agent, socket, quality, fps))
+}
+
+async fn handle_desktop_ws(agent: ConnectedAgent, mut ws: WebSocket, quality: u8, fps: u8) {
+    let mut stream = match agent.yamux.open_stream().await {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = ws
+                .send(WsMessage::Text(
+                    serde_json::json!({ "type": "error", "message": format!("Failed to open agent stream: {err}") })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            return;
+        }
+    };
+
+    let header = StreamOpenHeader::Desktop { quality, fps };
+    if let Err(err) = write_json_frame(&mut stream, &header, MAX_CONTROL_FRAME_BYTES).await {
+        let _ = ws
+            .send(WsMessage::Text(
+                serde_json::json!({ "type": "error", "message": format!("Failed to send desktop header: {err}") })
+                    .to_string()
+                    .into(),
+            ))
+            .await;
+        return;
+    }
+
+    match timeout(
+        Duration::from_secs(12),
+        read_json_frame::<_, StreamOpenAck>(&mut stream, MAX_CONTROL_FRAME_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(Some(StreamOpenAck::Ok))) => {}
+        Ok(Ok(Some(StreamOpenAck::Error { message }))) => {
+            let _ = ws
+                .send(WsMessage::Text(
+                    serde_json::json!({ "type": "error", "message": message })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            return;
+        }
+        _ => {
+            let _ = ws
+                .send(WsMessage::Text(
+                    serde_json::json!({ "type": "error", "message": "Desktop handshake failed or timed out (update agent to >= 0.1.6)." })
+                        .to_string()
+                        .into(),
+                ))
+                .await;
+            return;
+        }
+    }
+
+    let (mut desk_read, mut desk_write) = AsyncReadExt::split(stream);
+    let (mut ws_tx, mut ws_rx) = ws.split();
+
+    let (frame_tx, mut frame_rx) = mpsc::channel::<DesktopWireFrame>(16);
+    let reader_task = tokio::spawn(async move {
+        loop {
+            match read_desktop_frame(&mut desk_read).await {
+                Ok(Some(frame)) => {
+                    if frame_tx.send(frame).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) | Err(_) => break,
+            }
+        }
+    });
+
+    let mut ping_interval = tokio::time::interval(Duration::from_secs(15));
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = ping_interval.tick() => {
+                if ws_tx.send(WsMessage::Ping(Bytes::new())).await.is_err() {
+                    break;
+                }
+            }
+            maybe_frame = frame_rx.recv() => {
+                match maybe_frame {
+                    Some(DesktopWireFrame::Jpeg(bytes)) => {
+                        if ws_tx.send(WsMessage::Binary(Bytes::from(bytes))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(DesktopWireFrame::Event(json)) => {
+                        if ws_tx.send(WsMessage::Text(json.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            ws_msg = ws_rx.next() => {
+                match ws_msg {
+                    Some(Ok(WsMessage::Text(text))) => {
+                        if let Ok(ev) = serde_json::from_str::<DesktopInput>(&text) {
+                            if write_json_frame(&mut desk_write, &ev, MAX_CONTROL_FRAME_BYTES)
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Ping(p))) => {
+                        let _ = ws_tx.send(WsMessage::Pong(p)).await;
+                    }
+                    Some(Ok(WsMessage::Pong(_))) => {}
+                    Some(Ok(WsMessage::Close(_))) | None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    reader_task.abort();
 }
 
 // ---------------------------------------------------------------------------
