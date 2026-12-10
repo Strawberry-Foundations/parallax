@@ -1562,9 +1562,10 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "parallax-agent"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "clap",
  "futures-util",
@@ -1589,7 +1590,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-cli"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1607,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-core"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "aws-lc-rs",
  "axum",
@@ -1626,7 +1627,7 @@ dependencies = [
 
 [[package]]
 name = "parallax-server"
-version = "0.1.6"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "argon2",
