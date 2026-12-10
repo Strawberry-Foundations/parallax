@@ -209,11 +209,24 @@ pub fn router(state: AppState) -> Router {
             patch(patch_check).delete(remove_check),
         )
         .route("/api/v1/checks/{check_id}/run", post(trigger_check_now))
+        .route("/api/v1/nodes/uptime", get(get_nodes_uptime))
         .route("/api/v1/nodes/{node_id}/checks", get(get_node_checks))
+        .route(
+            "/api/v1/nodes/{node_id}/support-bundle",
+            get(download_support_bundle),
+        )
         .route("/api/v1/nodes/{node_id}/files", get(list_node_files))
         .route(
             "/api/v1/nodes/{node_id}/files/download",
             get(download_node_file),
+        )
+        .route(
+            "/api/v1/nodes/{node_id}/files/tail",
+            get(tail_node_file),
+        )
+        .route(
+            "/api/v1/nodes/{node_id}/files/transfer",
+            post(transfer_node_file),
         )
         .route(
             "/api/v1/nodes/{node_id}/files/upload",
@@ -2295,6 +2308,19 @@ async fn run_bulk_script(
 #[derive(Deserialize)]
 struct FilePathQuery {
     path: Option<String>,
+    #[serde(default)]
+    backup: Option<bool>,
+    #[serde(default)]
+    offset: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RemoteTransferRequest {
+    source_path: String,
+    target_node_id: Uuid,
+    target_path: String,
+    #[serde(default)]
+    backup: bool,
 }
 
 async fn send_file_request(
@@ -2439,7 +2465,10 @@ async fn upload_node_file(
     Query(query): Query<FilePathQuery>,
     body: Bytes,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
         return resp;
     }
     let Some(path) = query.path.filter(|p| !p.trim().is_empty()) else {
@@ -2449,6 +2478,7 @@ async fn upload_node_file(
         )
             .into_response();
     };
+    let backup = query.backup.unwrap_or(false);
 
     db::write_audit_log(
         &state.db,
@@ -2457,7 +2487,7 @@ async fn upload_node_file(
         "file.upload",
         &node_id.to_string(),
         Some(&peer_addr.ip().to_string()),
-        &format!("{path} ({} bytes)", body.len()),
+        &format!("{path} ({} bytes{})", body.len(), if backup { ", .bak" } else { "" }),
     )
     .await;
 
@@ -2467,6 +2497,7 @@ async fn upload_node_file(
         FileRequest::Upload {
             path,
             data: body.to_vec(),
+            backup,
         },
     )
     .await
@@ -2482,6 +2513,216 @@ async fn upload_node_file(
             .into_response(),
         Ok(_) => StatusCode::BAD_GATEWAY.into_response(),
         Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn tail_node_file(
+    user: AuthUser,
+    State(state): State<AppState>,
+    Path(node_id): Path<Uuid>,
+    Query(query): Query<FilePathQuery>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let Some(path) = query.path.filter(|p| !p.trim().is_empty()) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "missing ?path=..." })),
+        )
+            .into_response();
+    };
+
+    match send_file_request(
+        &state,
+        node_id,
+        FileRequest::Tail {
+            path,
+            offset: query.offset,
+            max_bytes: Some(65_536),
+        },
+    )
+    .await
+    {
+        Ok(FileResponse::TailData {
+            content,
+            next_offset,
+            file_size,
+        }) => Json(serde_json::json!({
+            "content": content,
+            "next_offset": next_offset,
+            "file_size": file_size,
+        }))
+        .into_response(),
+        Ok(FileResponse::Error { message }) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Ok(_) => StatusCode::BAD_GATEWAY.into_response(),
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn transfer_node_file(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(source_node_id): Path<Uuid>,
+    Json(req): Json<RemoteTransferRequest>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, source_node_id).await {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, req.target_node_id).await {
+        return resp;
+    }
+
+    let data = match send_file_request(
+        &state,
+        source_node_id,
+        FileRequest::Download {
+            path: req.source_path.clone(),
+        },
+    )
+    .await
+    {
+        Ok(FileResponse::FileData { data, .. }) => data,
+        Ok(FileResponse::Error { message }) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": message })),
+            )
+                .into_response();
+        }
+        Ok(_) => return StatusCode::BAD_GATEWAY.into_response(),
+        Err((status, msg)) => {
+            return (status, Json(serde_json::json!({ "error": msg }))).into_response();
+        }
+    };
+
+    let size = data.len();
+    match send_file_request(
+        &state,
+        req.target_node_id,
+        FileRequest::Upload {
+            path: req.target_path.clone(),
+            data,
+            backup: req.backup,
+        },
+    )
+    .await
+    {
+        Ok(FileResponse::Uploaded { path, bytes }) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "file.transfer",
+                &req.target_node_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                &format!("{} -> {} ({size} bytes)", req.source_path, path),
+            )
+            .await;
+            Json(serde_json::json!({ "status": "transferred", "path": path, "bytes": bytes }))
+                .into_response()
+        }
+        Ok(FileResponse::Error { message }) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": message })),
+        )
+            .into_response(),
+        Ok(_) => StatusCode::BAD_GATEWAY.into_response(),
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+async fn download_support_bundle(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<Uuid>,
+) -> Response {
+    if let Err(resp) = user.require(Role::Operator) {
+        return resp;
+    }
+    if let Err(resp) = ensure_node_access(&state, &user, node_id).await {
+        return resp;
+    }
+    let Some(agent) = state.agents.read().await.get(&node_id).cloned() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "node is offline" })),
+        )
+            .into_response();
+    };
+    let request_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_actions.write().await.insert(request_id, tx);
+    if agent
+        .control_tx
+        .send(ControlMessage::CollectSupportBundle { request_id })
+        .await
+        .is_err()
+    {
+        state.pending_actions.write().await.remove(&request_id);
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
+
+    match timeout(Duration::from_secs(20), rx).await {
+        Ok(Ok(outcome)) => {
+            db::write_audit_log(
+                &state.db,
+                Some(user.id),
+                &user.username,
+                "node.support_bundle",
+                &node_id.to_string(),
+                Some(&peer_addr.ip().to_string()),
+                &format!("hostname={}", agent.hostname),
+            )
+            .await;
+            let safe_host: String = agent
+                .hostname
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                .collect();
+            let disp = format!("attachment; filename=\"{safe_host}-support-bundle.txt\"");
+            (
+                [
+                    (header::CONTENT_TYPE, "text/plain; charset=utf-8".to_string()),
+                    (header::CONTENT_DISPOSITION, disp),
+                ],
+                outcome.message,
+            )
+                .into_response()
+        }
+        _ => {
+            state.pending_actions.write().await.remove(&request_id);
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({ "error": "timed out collecting support bundle" })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn get_nodes_uptime(user: AuthUser, State(state): State<AppState>) -> Response {
+    if let Err(resp) = user.require(Role::Viewer) {
+        return resp;
+    }
+    match db::get_nodes_uptime_24h(&state.db).await {
+        Ok(map) => Json(map).into_response(),
+        Err(err) => {
+            warn!("get_nodes_uptime_24h failed: {err}");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
     }
 }
 

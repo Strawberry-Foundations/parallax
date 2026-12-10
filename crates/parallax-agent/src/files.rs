@@ -1,3 +1,4 @@
+use std::io::SeekFrom;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -5,6 +6,7 @@ use parallax_core::{
     read_json_frame, write_json_frame, FileEntry, FileRequest, FileResponse, StreamOpenAck,
     MAX_CONTROL_FRAME_BYTES, MAX_FILE_FRAME_BYTES,
 };
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tracing::{debug, warn};
 
 pub async fn handle_file_stream(mut stream: yamux::Stream) {
@@ -27,7 +29,12 @@ pub async fn handle_file_stream(mut stream: yamux::Stream) {
     let response = match req {
         FileRequest::List { path } => list_dir(&path).await,
         FileRequest::Download { path } => download_file(&path).await,
-        FileRequest::Upload { path, data } => upload_file(&path, &data).await,
+        FileRequest::Upload { path, data, backup } => upload_file(&path, &data, backup).await,
+        FileRequest::Tail {
+            path,
+            offset,
+            max_bytes,
+        } => tail_file(&path, offset, max_bytes).await,
     };
 
     if let Err(err) = write_json_frame(&mut stream, &response, MAX_FILE_FRAME_BYTES).await {
@@ -95,14 +102,24 @@ async fn download_file(path: &str) -> FileResponse {
     }
 }
 
-async fn upload_file(path: &str, data: &[u8]) -> FileResponse {
-    if let Some(parent) = Path::new(path).parent() {
+async fn upload_file(path: &str, data: &[u8], backup: bool) -> FileResponse {
+    let target = Path::new(path);
+    if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(err) = tokio::fs::create_dir_all(parent).await {
                 return FileResponse::Error {
                     message: format!("cannot create parent directory: {err}"),
                 };
             }
+        }
+    }
+
+    if backup && target.exists() {
+        let bak_path = format!("{path}.bak");
+        if let Err(err) = tokio::fs::copy(target, &bak_path).await {
+            return FileResponse::Error {
+                message: format!("failed to create backup '{bak_path}': {err}"),
+            };
         }
     }
 
@@ -114,5 +131,59 @@ async fn upload_file(path: &str, data: &[u8]) -> FileResponse {
         Err(err) => FileResponse::Error {
             message: format!("cannot write file '{path}': {err}"),
         },
+    }
+}
+
+async fn tail_file(path: &str, offset: Option<u64>, max_bytes: Option<usize>) -> FileResponse {
+    let cap = max_bytes.unwrap_or(65_536).clamp(1024, 512 * 1024);
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(f) => f,
+        Err(err) => {
+            return FileResponse::Error {
+                message: format!("cannot open '{path}': {err}"),
+            };
+        }
+    };
+    let file_size = match file.metadata().await {
+        Ok(m) => m.len(),
+        Err(err) => {
+            return FileResponse::Error {
+                message: format!("cannot stat '{path}': {err}"),
+            };
+        }
+    };
+
+    // Initial tail (None) or log rotation (offset > file_size): read the last 16 KiB.
+    let start = match offset {
+        Some(off) if off <= file_size => off,
+        _ => file_size.saturating_sub(16_384),
+    };
+
+    if let Err(err) = file.seek(SeekFrom::Start(start)).await {
+        return FileResponse::Error {
+            message: format!("cannot seek '{path}': {err}"),
+        };
+    }
+
+    let to_read = ((file_size - start) as usize).min(cap);
+    let mut buf = vec![0u8; to_read];
+    let mut read_total = 0usize;
+    while read_total < to_read {
+        match file.read(&mut buf[read_total..]).await {
+            Ok(0) => break,
+            Ok(n) => read_total += n,
+            Err(err) => {
+                return FileResponse::Error {
+                    message: format!("cannot read '{path}': {err}"),
+                };
+            }
+        }
+    }
+    buf.truncate(read_total);
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    FileResponse::TailData {
+        content,
+        next_offset: start + read_total as u64,
+        file_size,
     }
 }

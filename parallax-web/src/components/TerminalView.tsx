@@ -31,6 +31,7 @@ import {
   Search,
   Square,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { api, formatBytes, formatNetRate } from '../api';
@@ -189,6 +190,34 @@ const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(function 
 
   // Right-click context menu
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const [dragOver, setDragOver] = useState(false);
+  const [uploadingDrop, setUploadingDrop] = useState<string | null>(null);
+
+  const handleFileDrop = useCallback(
+    async (e: React.DragEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setDragOver(false);
+      if (!node || node.status !== 'online') return;
+      const file = e.dataTransfer.files?.[0];
+      if (!file) return;
+      const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+      const targetPath = `/tmp/${safeName}`;
+      setUploadingDrop(safeName);
+      try {
+        await api.uploadFile(node.id, targetPath, await file.arrayBuffer());
+        const quoted = `'${targetPath}' `;
+        onUserInputRef.current(paneId, quoted);
+        termRef.current?.focus();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Upload failed';
+        termRef.current?.write(`\r\n\x1b[31m[parallax] Upload fehlgeschlagen: ${msg}\x1b[0m\r\n`);
+      } finally {
+        setUploadingDrop(null);
+      }
+    },
+    [node, paneId]
+  );
 
   const sendRawBytes = useCallback((data: string) => {
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -764,8 +793,39 @@ const TerminalPane = forwardRef<TerminalPaneHandle, TerminalPaneProps>(function 
           e.preventDefault();
           setCtxMenu({ x: e.clientX, y: e.clientY });
         }}
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes('Files')) {
+            e.preventDefault();
+            setDragOver(true);
+          }
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(e) => void handleFileDrop(e)}
       >
         <div ref={containerRef} className="w-full h-full p-3" />
+
+        {/* Drag-and-Drop File Upload Overlay */}
+        {(dragOver || uploadingDrop) && (
+          <div
+            className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-2 pointer-events-none"
+            style={{
+              background: 'rgba(18, 18, 26, 0.78)',
+              border: '2px dashed var(--md-primary)',
+              borderRadius: '24px',
+            }}
+          >
+            <Upload className="w-7 h-7" style={{ color: 'var(--md-primary)' }} />
+            <div className="text-xs font-mono font-semibold text-white">
+              {uploadingDrop
+                ? isDe
+                  ? `Lade ${uploadingDrop} nach /tmp/ hoch…`
+                  : `Uploading ${uploadingDrop} to /tmp/…`
+                : isDe
+                  ? 'Datei ablegen → Upload nach /tmp/ & Pfad einfügen'
+                  : 'Drop file → upload to /tmp/ & insert path'}
+            </div>
+          </div>
+        )}
 
         {/* Floating Search Bar */}
         {searchOpen && (

@@ -548,3 +548,71 @@ pub async fn run_os_updates(request_id: Uuid) -> ControlMessage {
         },
     }
 }
+
+async fn run_diag_cmd(program: &str, args: &[&str], max_chars: usize) -> String {
+    let timed = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        Command::new(program).args(args).output(),
+    )
+    .await;
+    match timed {
+        Ok(Ok(out)) => {
+            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let err = String::from_utf8_lossy(&out.stderr);
+            if !err.trim().is_empty() {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&err);
+            }
+            if text.len() > max_chars {
+                text.truncate(max_chars);
+                text.push_str("\n... [truncated]\n");
+            }
+            text
+        }
+        Ok(Err(err)) => format!("[unavailable: {err}]\n"),
+        Err(_) => "[timed out]\n".to_string(),
+    }
+}
+
+/// Collects a read-only diagnostic bundle without executing arbitrary shell code.
+pub async fn collect_support_bundle(request_id: Uuid) -> ControlMessage {
+    let now = chrono::Utc::now().to_rfc3339();
+    let mut bundle = format!("# Parallax Diagnostic Support Bundle\nGenerated: {now}\n\n");
+
+    #[cfg(not(windows))]
+    let sections: &[(&str, &str, &[&str], usize)] = &[
+        ("System (uname -a)", "uname", &["-a"], 1024),
+        ("Uptime & Load", "uptime", &[], 1024),
+        ("Disk Usage (df -h)", "df", &["-h"], 16_384),
+        ("Memory (free -h)", "free", &["-h"], 4096),
+        ("Network Interfaces (ip a)", "ip", &["a"], 32_768),
+        ("Listening Ports (ss -tulpn)", "ss", &["-tulpn"], 32_768),
+        ("Failed Services", "systemctl", &["--failed", "--no-pager"], 16_384),
+        ("Journalctl (last 150 lines)", "journalctl", &["-n", "150", "--no-pager"], 65_536),
+        ("Kernel Ring Buffer (dmesg)", "dmesg", &["-T", "--level=err,warn"], 32_768),
+    ];
+
+    #[cfg(windows)]
+    let sections: &[(&str, &str, &[&str], usize)] = &[
+        ("System Info", "systeminfo", &[], 16_384),
+        ("Network Config", "ipconfig", &["/all"], 32_768),
+        ("Listening Ports", "netstat", &["-ano"], 32_768),
+    ];
+
+    for (title, prog, args, limit) in sections {
+        bundle.push_str(&format!("===== {title} =====\n"));
+        bundle.push_str(&run_diag_cmd(prog, args, *limit).await);
+        if !bundle.ends_with('\n') {
+            bundle.push('\n');
+        }
+        bundle.push('\n');
+    }
+
+    ControlMessage::ActionResult {
+        request_id,
+        success: true,
+        message: bundle,
+    }
+}

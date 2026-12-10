@@ -153,23 +153,25 @@ export function UpdatesView({
           </p>
         </div>
         <span
-          className="inline-flex items-center gap-1.5 text-xs font-semibold px-3.5 py-1.5 rounded-full"
-          style={
-            outdatedNodes.length > 0
-              ? { background: 'var(--md-warn-container)', color: 'var(--md-warn)' }
-              : { background: 'var(--md-online-container)', color: 'var(--md-online)' }
-          }
+          className="inline-flex items-center gap-2 text-xs font-semibold px-3.5 py-1.5 rounded-full border"
+          style={{
+            background: 'var(--md-surface-container)',
+            color: 'var(--md-on-surface)',
+            borderColor: 'var(--md-outline-variant)',
+          }}
         >
+          <span
+            className="w-2 h-2 rounded-full"
+            style={{
+              background: outdatedNodes.length > 0 ? 'var(--md-warn)' : 'var(--md-online)',
+            }}
+          />
           {outdatedNodes.length > 0 ? (
             <>
-              <AlertCircle className="w-3.5 h-3.5" />
               {outdatedNodes.length} {isDe ? 'Agent(s) veraltet' : 'agent(s) outdated'}
             </>
           ) : (
-            <>
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              {isDe ? 'Alle Online-Agents aktuell' : 'All online agents up to date'}
-            </>
+            <>{isDe ? 'Alle Online-Agents aktuell' : 'All online agents up to date'}</>
           )}
         </span>
       </div>
@@ -229,10 +231,10 @@ export function UpdatesView({
           </div>
 
           {updatableOnline.length === 0 && onlineNodes.length > 0 && (
-            <p className="text-xs" style={{ color: 'var(--md-warn)' }}>
+            <p className="text-xs" style={{ color: 'var(--md-on-surface-muted)' }}>
               {isDe
-                ? 'Hinweis: Im lokalen Release-Store oben ist noch kein Binary für die Plattformen deiner Online-Agents gespeichert. Klicke oben auf „Nach Releases suchen“ oder lade ein Binary hoch.'
-                : 'Note: No hosted binary in the Release Store above matches your online agents yet. Click "Sync Releases" or upload a binary above.'}
+                ? 'Kein passendes Binary im Release-Store.'
+                : 'No matching binary in Release Store.'}
             </p>
           )}
 

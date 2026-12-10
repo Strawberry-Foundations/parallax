@@ -350,22 +350,16 @@ export function SettingsView({
                   disabled={!isAdmin}
                   onClick={toggleAutoUpdate}
                   className="px-4 py-2 rounded-full border inline-flex items-center gap-2.5 text-xs font-semibold cursor-pointer transition-all duration-200 disabled:opacity-50"
-                  style={
-                    settings?.auto_update_agents
-                      ? {
-                          background: 'var(--md-online-container)',
-                          color: 'var(--md-online)',
-                          borderColor: 'var(--md-online)',
-                        }
-                      : {
-                          background: 'var(--md-surface-container)',
-                          color: 'var(--md-on-surface-variant)',
-                          borderColor: 'var(--md-outline-variant)',
-                        }
-                  }
+                  style={{
+                    background: 'var(--md-surface-container)',
+                    color: 'var(--md-on-surface)',
+                    borderColor: settings?.auto_update_agents
+                      ? 'var(--md-primary)'
+                      : 'var(--md-outline-variant)',
+                  }}
                 >
                   <span
-                    className="w-2.5 h-2.5 rounded-full"
+                    className="w-2 h-2 rounded-full"
                     style={{
                       background: settings?.auto_update_agents
                         ? 'var(--md-online)'
@@ -842,8 +836,11 @@ export function SettingsView({
 
                 {newApiKeyToken && (
                   <div
-                    className="p-3 rounded-2xl flex items-center justify-between gap-2"
-                    style={{ background: 'var(--md-online-container)' }}
+                    className="p-3 rounded-2xl border flex items-center justify-between gap-2"
+                    style={{
+                      background: 'var(--md-surface-container)',
+                      borderColor: 'var(--md-primary)',
+                    }}
                   >
                     <code className="text-xs font-mono break-all">{newApiKeyToken}</code>
                     <button

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   Cable,
@@ -36,6 +36,7 @@ interface CommandPaletteProps {
   onCopyTunnel: (node: NodeSummary) => void;
   onCopyText: (text: string, label: string) => void;
   onRebootNode: (node: NodeSummary) => void;
+  recentNodeIds?: string[];
 }
 
 interface PaletteItem {
@@ -63,10 +64,12 @@ export function CommandPalette({
   onCopyTunnel,
   onCopyText,
   onRebootNode,
+  recentNodeIds = [],
 }: CommandPaletteProps) {
   const { t } = useI18n();
   const [query, setQuery] = useState('');
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
     if (open) {
@@ -77,7 +80,28 @@ export function CommandPalette({
 
   const actions = useMemo<PaletteItem[]>(() => {
     const q = query.trim().toLowerCase();
-    const list: PaletteItem[] = [
+    const list: PaletteItem[] = [];
+
+    // Recently visited nodes at the top when query is empty
+    if (!q && recentNodeIds.length > 0) {
+      for (const rid of recentNodeIds.slice(0, 5)) {
+        const rn = nodes.find((n) => n.id === rid);
+        if (!rn) continue;
+        list.push({
+          id: `recent-${rn.id}`,
+          label: `${rn.hostname}`,
+          sublabel: `${rn.ip_address ?? rn.arch} · ${rn.status}`,
+          valueBadge: rn.status === 'online' ? 'Online' : 'Offline',
+          valueTone: rn.status === 'online' ? 'online' : 'danger',
+          category: 'Zuletzt',
+          searchKey: `${rn.hostname} recent zuletzt`,
+          icon: Clock,
+          run: () => onSelectNode(rn.id, 'overview'),
+        });
+      }
+    }
+
+    list.push(
       {
         id: 'v-dash',
         label: t('nav.dashboard'),
@@ -141,8 +165,8 @@ export function CommandPalette({
         category: t('cmdk.catView'),
         searchKey: `security tokens api keys audit 2fa ${t('nav.security')}`,
         run: () => onSwitchGlobal('security'),
-      },
-    ];
+      }
+    );
 
     // Sites / Workspaces quick switch
     list.push({
@@ -517,11 +541,17 @@ export function CommandPalette({
     onCopyTunnel,
     onCopyText,
     onRebootNode,
+    recentNodeIds,
   ]);
 
   useEffect(() => {
     setSelectedIndex(0);
   }, [query]);
+
+  useEffect(() => {
+    if (!open) return;
+    itemRefs.current[selectedIndex]?.scrollIntoView({ block: 'nearest' });
+  }, [selectedIndex, open]);
 
   if (!open) return null;
 
@@ -605,6 +635,9 @@ export function CommandPalette({
               return (
                 <button
                   key={action.id}
+                  ref={(el) => {
+                    itemRefs.current[idx] = el;
+                  }}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   onClick={() => {
                     action.run();

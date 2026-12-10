@@ -110,6 +110,11 @@ export function DashboardView({
   const isDe = locale === 'de';
   const [recordings, setRecordings] = useState<TerminalSessionSummary[]>([]);
   const [audit, setAudit] = useState<AuditLogRecord[]>([]);
+  const [scriptNames, setScriptNames] = useState<Map<string, string>>(new Map());
+  const [uptimeMap, setUptimeMap] = useState<
+    Record<string, ('up' | 'down' | 'partial' | 'unknown')[]>
+  >({});
+  const [loadingActivity, setLoadingActivity] = useState(true);
   const [viewMode, setViewMode] = useState<'cards' | 'table'>(() =>
     localStorage.getItem(VIEW_MODE_KEY) === 'table' ? 'table' : 'cards'
   );
@@ -122,8 +127,20 @@ export function DashboardView({
   }, [viewMode]);
 
   useEffect(() => {
-    api.listRecordings(activeSite?.id ?? null).then(setRecordings).catch(() => {});
-    api.listAuditLogs().then(setAudit).catch(() => {});
+    setLoadingActivity(true);
+    Promise.all([
+      api.listRecordings(activeSite?.id ?? null).then(setRecordings).catch(() => {}),
+      api.listAuditLogs().then(setAudit).catch(() => {}),
+      api.nodesUptime24h().then(setUptimeMap).catch(() => {}),
+      api
+        .listScripts()
+        .then((list) => {
+          const m = new Map<string, string>();
+          for (const s of list) m.set(s.id, s.name);
+          setScriptNames(m);
+        })
+        .catch(() => {}),
+    ]).finally(() => setLoadingActivity(false));
     setSelectedIds([]);
   }, [activeSite?.id]);
 
@@ -138,6 +155,12 @@ export function DashboardView({
     for (const s of sites) m.set(s.id, s);
     return m;
   }, [sites]);
+
+  const nodeById = useMemo(() => {
+    const m = new Map<string, NodeSummary>();
+    for (const n of nodes) m.set(n.id, n);
+    return m;
+  }, [nodes]);
 
   // Nodes passed into DashboardView are already scoped to activeSite by App.tsx
   const scopedNodes = nodes;
@@ -1080,6 +1103,62 @@ export function DashboardView({
                     </div>
                   )}
 
+                  {/* 24h Uptime Status Bar (Uptime Kuma style) */}
+                  {uptimeMap[node.id] && uptimeMap[node.id].length > 0 && (() => {
+                    const segs = uptimeMap[node.id];
+                    const known = segs.filter((s) => s !== 'unknown');
+                    const upScore =
+                      known.length > 0
+                        ? Math.round(
+                            (known.reduce((acc, s) => acc + (s === 'up' ? 1 : s === 'partial' ? 0.5 : 0), 0) /
+                              known.length) *
+                              100
+                          )
+                        : node.status === 'online'
+                          ? 100
+                          : 0;
+                    return (
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px] font-mono">
+                          <span style={{ color: 'var(--md-on-surface-muted)' }}>24h Uptime</span>
+                          <span
+                            className="font-semibold tabular-nums"
+                            style={{
+                              color:
+                                upScore >= 95
+                                  ? 'var(--md-online)'
+                                  : upScore >= 70
+                                    ? 'var(--md-warn)'
+                                    : 'var(--md-offline)',
+                            }}
+                          >
+                            {upScore}%
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-[2px] h-2">
+                          {segs.map((st, idx) => (
+                            <span
+                              key={idx}
+                              className="flex-1 h-full rounded-[2px]"
+                              title={`-${24 - idx}h: ${st}`}
+                              style={{
+                                background:
+                                  st === 'up'
+                                    ? 'var(--md-online)'
+                                    : st === 'partial'
+                                      ? 'var(--md-warn)'
+                                      : st === 'down'
+                                        ? 'var(--md-offline)'
+                                        : 'var(--md-surface-container)',
+                                opacity: st === 'unknown' ? 0.55 : 0.9,
+                              }}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Footer: Group + Tags + Quick-Actions */}
                   <div className="flex items-center justify-between gap-2 pt-0.5">
                     <div className="flex flex-wrap items-center gap-1 min-w-0">
@@ -1388,28 +1467,69 @@ export function DashboardView({
               Audit Log
             </button>
           </div>
-          {scopedAudit.length === 0 ? (
+          {loadingActivity && scopedAudit.length === 0 ? (
+            <div className="space-y-2">
+              {[0, 1, 2, 3].map((i) => (
+                <div
+                  key={i}
+                  className="h-9 rounded-2xl animate-pulse"
+                  style={{ background: 'var(--md-surface-low)' }}
+                />
+              ))}
+            </div>
+          ) : scopedAudit.length === 0 ? (
             <p className="text-xs" style={{ color: 'var(--md-on-surface-muted)' }}>
               {t('dash.noActivity')}
             </p>
           ) : (
             <div className="space-y-2">
-              {scopedAudit.slice(0, 5).map((log) => (
-                <div
-                  key={log.id}
-                  className="px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-2 text-xs font-mono"
-                  style={{ background: 'var(--md-surface-low)' }}
-                >
-                  <div className="min-w-0 truncate">
-                    <span className="font-semibold">{log.actor_username}</span>{' '}
-                    <span style={{ color: 'var(--md-primary)' }}>{log.action}</span>{' '}
-                    <span style={{ color: 'var(--md-on-surface-muted)' }}>{log.target}</span>
+              {scopedAudit.slice(0, 5).map((log) => {
+                const matchedNode = nodeById.get(log.target);
+                const matchedScript = scriptNames.get(log.target);
+                const detailHost = !matchedNode
+                  ? log.details?.match(/hostname=([^\s]+)/)?.[1]
+                  : undefined;
+                return (
+                  <div
+                    key={log.id}
+                    className="px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-2 text-xs font-mono"
+                    style={{ background: 'var(--md-surface-low)' }}
+                  >
+                    <div className="min-w-0 truncate">
+                      <span className="font-semibold">{log.actor_username}</span>{' '}
+                      <span style={{ color: 'var(--md-primary)' }}>{log.action}</span>{' '}
+                      {matchedNode ? (
+                        <button
+                          type="button"
+                          onClick={() => onOpenNode(matchedNode.id, 'overview')}
+                          className="underline decoration-dotted hover:decoration-solid font-semibold cursor-pointer"
+                          style={{ color: 'var(--md-on-surface)' }}
+                          title={matchedNode.id}
+                        >
+                          {matchedNode.hostname}
+                        </button>
+                      ) : matchedScript ? (
+                        <button
+                          type="button"
+                          onClick={() => onNavigateGlobal('scripts')}
+                          className="underline decoration-dotted hover:decoration-solid font-semibold cursor-pointer"
+                          style={{ color: 'var(--md-on-surface)' }}
+                          title={log.target}
+                        >
+                          {matchedScript}
+                        </button>
+                      ) : (
+                        <span style={{ color: 'var(--md-on-surface-muted)' }} title={log.target}>
+                          {detailHost ?? log.target}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11px] shrink-0" style={{ color: 'var(--md-on-surface-muted)' }}>
+                      {new Date(log.timestamp).toLocaleTimeString()}
+                    </span>
                   </div>
-                  <span className="text-[11px] shrink-0" style={{ color: 'var(--md-on-surface-muted)' }}>
-                    {new Date(log.timestamp).toLocaleTimeString()}
-                  </span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
@@ -1427,7 +1547,17 @@ export function DashboardView({
               {t('nav.replays')}
             </button>
           </div>
-          {recordings.length === 0 ? (
+          {loadingActivity && recordings.length === 0 ? (
+            <div className="space-y-2">
+              {[0, 1, 2, 3].map((i) => (
+                <div
+                  key={i}
+                  className="h-9 rounded-2xl animate-pulse"
+                  style={{ background: 'var(--md-surface-low)' }}
+                />
+              ))}
+            </div>
+          ) : recordings.length === 0 ? (
             <p className="text-xs" style={{ color: 'var(--md-on-surface-muted)' }}>
               {t('dash.noReplays')}
             </p>

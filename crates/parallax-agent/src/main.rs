@@ -695,6 +695,13 @@ async fn run_session(
                             let _ = tx.send(resp).await;
                         });
                     }
+                    Ok(Some(ControlMessage::CollectSupportBundle { request_id })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let resp = system::collect_support_bundle(request_id).await;
+                            let _ = tx.send(resp).await;
+                        });
+                    }
                     Ok(Some(other)) => {
                         debug!(?other, "received control message from server");
                     }

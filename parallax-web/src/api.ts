@@ -475,14 +475,53 @@ export const api = {
     request<{ path: string; entries: FileEntry[] }>(
       `/api/v1/nodes/${nodeId}/files?path=${encodeURIComponent(path)}`
     ),
-  uploadFile: (nodeId: string, path: string, data: ArrayBuffer) =>
+  readTextFile: async (nodeId: string, path: string): Promise<string> => {
+    const res = await fetch(
+      `/api/v1/nodes/${nodeId}/files/download?path=${encodeURIComponent(path)}`,
+      { credentials: 'same-origin' }
+    );
+    if (!res.ok) {
+      const msg = await res.text().catch(() => '');
+      throw new Error(msg || `HTTP ${res.status}`);
+    }
+    return res.text();
+  },
+  uploadFile: (nodeId: string, path: string, data: ArrayBuffer | string, backup = false) =>
     request<{ status: string; path: string; bytes: number }>(
-      `/api/v1/nodes/${nodeId}/files/upload?path=${encodeURIComponent(path)}`,
+      `/api/v1/nodes/${nodeId}/files/upload?path=${encodeURIComponent(path)}${backup ? '&backup=true' : ''}`,
       {
         method: 'POST',
         body: data,
       }
     ),
+  tailFile: (nodeId: string, path: string, offset?: number) =>
+    request<{ content: string; next_offset: number; file_size: number }>(
+      `/api/v1/nodes/${nodeId}/files/tail?path=${encodeURIComponent(path)}${
+        offset != null ? `&offset=${offset}` : ''
+      }`
+    ),
+  transferFile: (
+    sourceNodeId: string,
+    sourcePath: string,
+    targetNodeId: string,
+    targetPath: string,
+    backup = true
+  ) =>
+    request<{ status: string; path: string; bytes: number }>(
+      `/api/v1/nodes/${sourceNodeId}/files/transfer`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          source_path: sourcePath,
+          target_node_id: targetNodeId,
+          target_path: targetPath,
+          backup,
+        }),
+      }
+    ),
+  nodesUptime24h: () =>
+    request<Record<string, ('up' | 'down' | 'partial' | 'unknown')[]>>('/api/v1/nodes/uptime'),
+  supportBundleUrl: (nodeId: string) => `/api/v1/nodes/${nodeId}/support-bundle`,
 
   listEnrollmentTokens: () => request<EnrollmentTokenRecord[]>('/api/v1/enrollment-tokens'),
   createEnrollmentToken: (

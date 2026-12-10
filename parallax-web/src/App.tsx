@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -6,6 +6,7 @@ import {
   BellOff,
   BookOpen,
   Box,
+  Check,
   ChevronRight,
   ChevronUp,
   Cog,
@@ -35,6 +36,7 @@ import {
   Shield,
   ShieldOff,
   Sparkles,
+  Star,
   Tag,
   Terminal,
   Trash2,
@@ -180,6 +182,61 @@ export default function App() {
   const [updatingOs, setUpdatingOs] = useState(false);
   const [updatingAgent, setUpdatingAgent] = useState(false);
   const [powerMenuOpen, setPowerMenuOpen] = useState(false);
+  const [showAllInterfaces, setShowAllInterfaces] = useState(false);
+  const [serverLive, setServerLive] = useState<{ online: boolean; latencyMs: number | null }>({
+    online: true,
+    latencyMs: null,
+  });
+  const [favoriteIds, setFavoriteIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('parallax_favorite_nodes_v1');
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [recentNodeIds, setRecentNodeIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem('parallax_recent_nodes_v1');
+      return raw ? (JSON.parse(raw) as string[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [persistentTermNodeId, setPersistentTermNodeId] = useState<string | null>(null);
+  const gPrefixRef = useRef<number>(0);
+
+  function toggleFavorite(nodeId: string) {
+    setFavoriteIds((prev) => {
+      const next = prev.includes(nodeId)
+        ? prev.filter((id) => id !== nodeId)
+        : [nodeId, ...prev];
+      try {
+        localStorage.setItem('parallax_favorite_nodes_v1', JSON.stringify(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }
+
+  function copyValue(value: string, label?: string) {
+    if (!value) return;
+    navigator.clipboard
+      ?.writeText(value)
+      .then(() => {
+        showToast(
+          label
+            ? locale === 'de'
+              ? `${label} kopiert`
+              : `${label} copied`
+            : locale === 'de'
+              ? 'Kopiert'
+              : 'Copied'
+        );
+      })
+      .catch(() => {});
+  }
 
   function openInDockedDrawer(
     node: NodeSummary,
@@ -239,10 +296,12 @@ export default function App() {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setCmdkOpen((o) => !o);
+        return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'j') {
         e.preventDefault();
         setSwitcherOpen((o) => !o);
+        return;
       }
       if (e.key === 'Escape') {
         setCmdkOpen(false);
@@ -250,10 +309,56 @@ export default function App() {
         setActivityOpen(false);
         setShortcutsOpen(false);
         setSwitcherOpen(false);
+        return;
+      }
+
+      // Skip single-key shortcuts when typing in inputs, textareas, or xterm
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName?.toLowerCase();
+      if (
+        tag === 'input' ||
+        tag === 'textarea' ||
+        tag === 'select' ||
+        target?.isContentEditable ||
+        target?.classList?.contains('xterm-helper-textarea') ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey
+      ) {
+        return;
+      }
+
+      if (e.key === '?') {
+        e.preventDefault();
+        setShortcutsOpen((o) => !o);
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+      const now = Date.now();
+      if (gPrefixRef.current && now - gPrefixRef.current < 900) {
+        gPrefixRef.current = 0;
+        const map: Record<string, DashboardGlobalSection> = {
+          o: 'dashboard',
+          s: 'scripts',
+          r: 'replays',
+          a: 'alerts',
+          n: 'netdev',
+          t: 'tunnels',
+        };
+        if (map[key]) {
+          e.preventDefault();
+          openGlobal(map[key]);
+        }
+        return;
+      }
+      if (key === 'g') {
+        gPrefixRef.current = now;
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   // Resolve initial /sites/:slug URL once sites list is loaded
@@ -326,6 +431,7 @@ export default function App() {
     let active = true;
 
     async function pollAll() {
+      const started = performance.now();
       try {
         const [list, hist, siteList, tuns, firing, netdevs] = await Promise.all([
           api.listNodes(),
@@ -335,6 +441,7 @@ export default function App() {
           api.listFiringAlerts(),
           api.listNetworkDevices(),
         ]);
+        const elapsed = Math.max(1, Math.round(performance.now() - started));
         if (active) {
           setNodes(list);
           setNodeHistories(hist);
@@ -342,9 +449,12 @@ export default function App() {
           setActiveTunnels(tuns);
           setFiringAlerts(firing);
           setNetworkDevices(netdevs);
+          setServerLive({ online: true, latencyMs: elapsed });
         }
       } catch {
-        // ignore transient polling error
+        if (active) {
+          setServerLive((prev) => ({ online: false, latencyMs: prev.latencyMs }));
+        }
       }
     }
 
@@ -392,7 +502,36 @@ export default function App() {
     setNotesDraft(activeNode?.notes ?? '');
     setWolMac(activeNode?.mac_address ?? '');
     setPowerMenuOpen(false);
+    setShowAllInterfaces(false);
   }, [activeNode?.id]);
+
+  // Keep TerminalView mounted when switching between tabs on the same node & track recent nodes
+  useEffect(() => {
+    if (route.kind === 'node') {
+      setRecentNodeIds((prev) => {
+        const next = [route.nodeId, ...prev.filter((id) => id !== route.nodeId)].slice(0, 6);
+        try {
+          localStorage.setItem('parallax_recent_nodes_v1', JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    }
+    if (route.kind === 'node' && route.tab === 'terminal') {
+      setPersistentTermNodeId(route.nodeId);
+    } else if (route.kind === 'node' && persistentTermNodeId && persistentTermNodeId !== route.nodeId) {
+      setPersistentTermNodeId(null);
+    }
+  }, [route, persistentTermNodeId]);
+
+  const favoriteNodes = useMemo(
+    () =>
+      favoriteIds
+        .map((id) => nodes.find((n) => n.id === id))
+        .filter((n): n is NodeSummary => Boolean(n)),
+    [favoriteIds, nodes]
+  );
 
   const activeSite = useMemo(
     () => (activeSiteId ? sites.find((s) => s.id === activeSiteId) ?? null : null),
@@ -868,6 +1007,86 @@ export default function App() {
 
         {/* Scrollable Device List */}
         <div className="flex-1 overflow-y-auto px-2.5 pb-2 space-y-1">
+          {/* Pinned Favorite Nodes across all sites */}
+          {favoriteNodes.length > 0 && (
+            <div className="mb-2 space-y-1">
+              <div
+                className="px-3 pt-1 pb-0.5 text-[10px] font-bold uppercase tracking-wider flex items-center gap-1.5"
+                style={{ color: 'var(--md-on-surface-muted)' }}
+              >
+                <Star className="w-3 h-3 fill-current" style={{ color: 'var(--md-primary)' }} />
+                {locale === 'de' ? 'Favoriten' : 'Favorites'}
+              </div>
+              {favoriteNodes.map((n) => {
+                const selected = route.kind === 'node' && route.nodeId === n.id;
+                return (
+                  <div
+                    key={`fav-${n.id}`}
+                    className="group relative flex items-center rounded-[18px] transition-all duration-200"
+                    style={
+                      selected
+                        ? {
+                            background: 'var(--md-primary-container)',
+                            color: 'var(--md-on-primary-container)',
+                          }
+                        : {
+                            background: 'transparent',
+                            color: 'var(--md-on-surface)',
+                          }
+                    }
+                  >
+                    <button
+                      onClick={() => openNode(n.id, 'overview')}
+                      className="flex-1 min-w-0 text-left px-3.5 py-2 cursor-pointer"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              n.status === 'online' ? 'animate-pulse' : ''
+                            }`}
+                            style={{
+                              background:
+                                n.status !== 'online'
+                                  ? 'var(--md-on-surface-muted)'
+                                  : n.check_status === 'warn' || n.check_status === 'fail'
+                                    ? 'var(--md-warn)'
+                                    : 'var(--md-online)',
+                            }}
+                          />
+                          <span className="text-xs font-semibold truncate">{n.hostname}</span>
+                        </div>
+                        {n.telemetry && (
+                          <span className="text-[11px] font-mono font-semibold shrink-0 tabular-nums">
+                            {n.telemetry.cpu_usage_percent.toFixed(0)}%
+                          </span>
+                        )}
+                      </div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleFavorite(n.id);
+                      }}
+                      className="p-1.5 mr-1 rounded-full opacity-70 hover:opacity-100 cursor-pointer"
+                      title={locale === 'de' ? 'Aus Favoriten entfernen' : 'Unpin favorite'}
+                    >
+                      <Star
+                        className="w-3 h-3 fill-current"
+                        style={{ color: 'var(--md-primary)' }}
+                      />
+                    </button>
+                  </div>
+                );
+              })}
+              <div
+                className="mx-3 my-1.5 border-t"
+                style={{ borderColor: 'var(--md-outline-variant)' }}
+              />
+            </div>
+          )}
+
           {filteredNodes.length === 0 ? (
             <div
               className="px-4 py-6 text-center text-xs"
@@ -878,11 +1097,11 @@ export default function App() {
           ) : (
             filteredNodes.map((n) => {
               const selected = route.kind === 'node' && route.nodeId === n.id;
+              const isFav = favoriteIds.includes(n.id);
               return (
-                <button
+                <div
                   key={n.id}
-                  onClick={() => openNode(n.id, 'overview')}
-                  className="w-full text-left px-3.5 py-2.5 rounded-[18px] cursor-pointer transition-all duration-200"
+                  className="group relative flex items-center rounded-[18px] transition-all duration-200"
                   style={
                     selected
                       ? {
@@ -895,47 +1114,76 @@ export default function App() {
                         }
                   }
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`w-2 h-2 rounded-full shrink-0 ${
-                          n.status === 'online' ? 'animate-pulse' : ''
-                        }`}
-                        title={
-                          n.status !== 'online'
-                            ? 'Offline'
-                            : n.check_status === 'fail'
-                              ? locale === 'de'
-                                ? 'Check fehlgeschlagen'
-                                : 'Check failing'
-                              : n.check_status === 'warn'
-                                ? locale === 'de'
-                                  ? 'Check-Warnung aktiv'
-                                  : 'Check warning active'
-                                : 'Online'
-                        }
-                        style={{
-                          background:
+                  <button
+                    onClick={() => openNode(n.id, 'overview')}
+                    className="flex-1 min-w-0 text-left px-3.5 py-2.5 cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            n.status === 'online' ? 'animate-pulse' : ''
+                          }`}
+                          title={
                             n.status !== 'online'
-                              ? 'var(--md-on-surface-muted)'
-                              : n.check_status === 'warn' || n.check_status === 'fail'
-                                ? 'var(--md-warn)'
-                                : 'var(--md-online)',
-                        }}
-                      />
-                      <span className="text-xs font-semibold truncate">{n.hostname}</span>
+                              ? 'Offline'
+                              : n.check_status === 'fail'
+                                ? locale === 'de'
+                                  ? 'Check fehlgeschlagen'
+                                  : 'Check failing'
+                                : n.check_status === 'warn'
+                                  ? locale === 'de'
+                                    ? 'Check-Warnung aktiv'
+                                    : 'Check warning active'
+                                  : 'Online'
+                          }
+                          style={{
+                            background:
+                              n.status !== 'online'
+                                ? 'var(--md-on-surface-muted)'
+                                : n.check_status === 'warn' || n.check_status === 'fail'
+                                  ? 'var(--md-warn)'
+                                  : 'var(--md-online)',
+                          }}
+                        />
+                        <span className="text-xs font-semibold truncate">{n.hostname}</span>
+                      </div>
+                      {n.telemetry && (
+                        <span className="text-[11px] font-mono font-semibold shrink-0 tabular-nums">
+                          {n.telemetry.cpu_usage_percent.toFixed(0)}%
+                        </span>
+                      )}
                     </div>
-                    {n.telemetry && (
-                      <span className="text-[11px] font-mono font-semibold shrink-0 tabular-nums">
-                        {n.telemetry.cpu_usage_percent.toFixed(0)}%
-                      </span>
-                    )}
-                  </div>
-                  <div className="mt-0.5 pl-4 flex items-center justify-between text-[11px] font-mono opacity-75">
-                    <span className="truncate">{n.ip_address ?? n.arch}</span>
-                    <span>{n.arch}</span>
-                  </div>
-                </button>
+                    <div className="mt-0.5 pl-4 flex items-center justify-between text-[11px] font-mono opacity-75">
+                      <span className="truncate">{n.ip_address ?? n.arch}</span>
+                      <span>{n.arch}</span>
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      toggleFavorite(n.id);
+                    }}
+                    className={`p-1.5 mr-1 rounded-full cursor-pointer transition-opacity ${
+                      isFav ? 'opacity-90' : 'opacity-0 group-hover:opacity-60 hover:!opacity-100'
+                    }`}
+                    title={
+                      isFav
+                        ? locale === 'de'
+                          ? 'Aus Favoriten entfernen'
+                          : 'Unpin favorite'
+                        : locale === 'de'
+                          ? 'Als Favorit anheften'
+                          : 'Pin to favorites'
+                    }
+                  >
+                    <Star
+                      className={`w-3.5 h-3.5 ${isFav ? 'fill-current' : ''}`}
+                      style={isFav ? { color: 'var(--md-primary)' } : undefined}
+                    />
+                  </button>
+                </div>
               );
             })
           )}
@@ -1107,8 +1355,38 @@ export default function App() {
             )}
           </div>
 
-          {/* Right: Decluttered Global Utilities (Quick Jump + Live Activity / Notifications) */}
+          {/* Right: Live Status Pill + Quick Jump + Notifications */}
           <div className="flex items-center gap-2 shrink-0">
+            <span
+              className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-mono border"
+              style={{
+                background: 'var(--md-surface-container)',
+                borderColor: 'var(--md-outline-variant)',
+                color: 'var(--md-on-surface-variant)',
+              }}
+              title={
+                serverLive.online
+                  ? locale === 'de'
+                    ? 'Server-Verbindung aktiv'
+                    : 'Server connection active'
+                  : locale === 'de'
+                    ? 'Server nicht erreichbar'
+                    : 'Server unreachable'
+              }
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${serverLive.online ? 'animate-pulse' : ''}`}
+                style={{
+                  background: serverLive.online ? 'var(--md-online)' : 'var(--md-offline)',
+                }}
+              />
+              {serverLive.online
+                ? serverLive.latencyMs != null
+                  ? `Live · ${serverLive.latencyMs}ms`
+                  : 'Live'
+                : 'Offline'}
+            </span>
+
             <button
               onClick={() => setCmdkOpen(true)}
               className="m3-btn-tonal inline-flex items-center gap-2 px-3 py-1.5 text-xs"
@@ -1380,7 +1658,39 @@ export default function App() {
               <div className="m3-expressive-hero p-6 flex flex-wrap items-center justify-between gap-4">
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-3">
-                    <h1 className="text-3xl m3-display">{activeNode.hostname}</h1>
+                    <button
+                      type="button"
+                      onClick={() => copyValue(activeNode.hostname, 'Hostname')}
+                      className="text-3xl m3-display hover:opacity-80 cursor-pointer text-left"
+                      title={locale === 'de' ? 'Hostname kopieren' : 'Copy hostname'}
+                    >
+                      {activeNode.hostname}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => toggleFavorite(activeNode.id)}
+                      className="p-1.5 rounded-full hover:bg-black/10 cursor-pointer"
+                      title={
+                        favoriteIds.includes(activeNode.id)
+                          ? locale === 'de'
+                            ? 'Aus Favoriten entfernen'
+                            : 'Remove from favorites'
+                          : locale === 'de'
+                            ? 'Als Favorit anheften'
+                            : 'Pin to favorites'
+                      }
+                    >
+                      <Star
+                        className={`w-4 h-4 ${
+                          favoriteIds.includes(activeNode.id) ? 'fill-current' : 'opacity-50'
+                        }`}
+                        style={
+                          favoriteIds.includes(activeNode.id)
+                            ? { color: 'var(--md-primary)' }
+                            : undefined
+                        }
+                      />
+                    </button>
                     <span
                       className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full"
                       style={
@@ -1410,15 +1720,32 @@ export default function App() {
                     </span>
                   </div>
                   <p
-                    className="text-xs font-mono"
+                    className="text-xs font-mono flex flex-wrap items-center gap-1.5"
                     style={{ color: 'var(--md-on-surface-variant)' }}
                   >
-                    {activeNode.os_info} · {activeNode.arch} · {activeNode.ip_address ?? '—'}
-                    {activeNode.agent_version ? ` · Agent v${activeNode.agent_version.replace(/^v/i, '')}` : ''}
+                    <span>
+                      {activeNode.os_info} · {activeNode.arch} ·
+                    </span>
+                    {activeNode.ip_address ? (
+                      <button
+                        type="button"
+                        onClick={() => copyValue(activeNode.ip_address!, 'IP')}
+                        className="inline-flex items-center gap-1 hover:underline cursor-pointer font-semibold"
+                        title={locale === 'de' ? 'IP-Adresse kopieren' : 'Copy IP address'}
+                      >
+                        {activeNode.ip_address}
+                        <Copy className="w-3 h-3 opacity-60" />
+                      </button>
+                    ) : (
+                      <span>—</span>
+                    )}
+                    {activeNode.agent_version && (
+                      <span>· Agent v{activeNode.agent_version.replace(/^v/i, '')}</span>
+                    )}
                   </p>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <button
                     onClick={() => openInDockedDrawer(activeNode, 'terminal')}
                     disabled={activeNode.status !== 'online' || user.role === 'viewer'}
@@ -1432,6 +1759,22 @@ export default function App() {
                     <Terminal className="w-4 h-4" />
                     {t('node.openTerminal')}
                   </button>
+                  {activeNode.status === 'online' && user.role !== 'viewer' && (
+                    <a
+                      href={api.supportBundleUrl(activeNode.id)}
+                      className="m3-btn-tonal px-3.5 py-2.5 text-xs inline-flex items-center gap-1.5"
+                      title={
+                        locale === 'de'
+                          ? 'Diagnose-Paket (uname, df, ip, ss, journalctl, dmesg) laden'
+                          : 'Download diagnostic support bundle'
+                      }
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span className="hidden sm:inline">
+                        {locale === 'de' ? 'Diagnose-Paket' : 'Support Bundle'}
+                      </span>
+                    </a>
+                  )}
                   <button
                     onClick={() => openNode(activeNode.id, 'scripts')}
                     disabled={user.role === 'viewer'}
@@ -1867,9 +2210,18 @@ export default function App() {
                         <Cpu className="w-4 h-4" style={{ color: 'var(--md-primary)' }} />
                         Hardware & Betriebssystem
                       </div>
-                      <span className="text-[11px] font-mono" style={{ color: 'var(--md-on-surface-muted)' }}>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          copyValue(activeNode.host_details!.kernel_version, 'Kernel')
+                        }
+                        className="text-[11px] font-mono inline-flex items-center gap-1 hover:underline cursor-pointer"
+                        style={{ color: 'var(--md-on-surface-muted)' }}
+                        title={locale === 'de' ? 'Kernel-Version kopieren' : 'Copy kernel version'}
+                      >
                         Kernel {activeNode.host_details.kernel_version}
-                      </span>
+                        <Copy className="w-3 h-3 opacity-60" />
+                      </button>
                     </div>
 
                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs font-mono">
@@ -1903,67 +2255,165 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* Disk Partitions */}
-                    {activeNode.host_details.disks.length > 0 && (
-                      <div className="space-y-1.5">
-                        <div className="text-[10px] font-bold uppercase tracking-wider opacity-65">
-                          Partitionen & Dateisysteme
-                        </div>
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                          {activeNode.host_details.disks.slice(0, 6).map((d) => {
-                            const pct = d.total_bytes > 0 ? (d.used_bytes / d.total_bytes) * 100 : 0;
-                            return (
-                              <div
-                                key={d.mount_point}
-                                className="p-2.5 rounded-xl text-[11px] font-mono space-y-1"
-                                style={{ background: 'var(--md-surface-low)' }}
-                              >
-                                <div className="flex justify-between gap-2">
-                                  <span className="font-semibold truncate">
-                                    {d.mount_point} <span className="opacity-60">({d.fs_type})</span>
-                                  </span>
-                                  <span className="shrink-0">
-                                    {formatBytes(d.used_bytes)} / {formatBytes(d.total_bytes)}
-                                  </span>
-                                </div>
+                    {/* Disk Partitions (deduplicates identical Btrfs/ZFS subvolumes) */}
+                    {activeNode.host_details.disks.length > 0 && (() => {
+                      const grouped = new Map<
+                        string,
+                        {
+                          primary: (typeof activeNode.host_details.disks)[number];
+                          mounts: string[];
+                        }
+                      >();
+                      for (const d of activeNode.host_details.disks) {
+                        const isSubvolFs =
+                          d.fs_type.toLowerCase() === 'btrfs' || d.fs_type.toLowerCase() === 'zfs';
+                        const key = isSubvolFs
+                          ? `${d.fs_type}|${d.name}|${d.total_bytes}|${d.used_bytes}`
+                          : `${d.mount_point}|${d.name}`;
+                        const existing = grouped.get(key);
+                        if (!existing) {
+                          grouped.set(key, { primary: d, mounts: [d.mount_point] });
+                        } else {
+                          existing.mounts.push(d.mount_point);
+                          // Prefer `/` or shorter mountpoint as primary label
+                          if (
+                            d.mount_point === '/' ||
+                            (existing.primary.mount_point !== '/' &&
+                              d.mount_point.length < existing.primary.mount_point.length)
+                          ) {
+                            existing.primary = d;
+                          }
+                        }
+                      }
+                      const deduped = Array.from(grouped.values()).slice(0, 6);
+                      return (
+                        <div className="space-y-1.5">
+                          <div className="text-[10px] font-bold uppercase tracking-wider opacity-65">
+                            Partitionen & Dateisysteme
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            {deduped.map(({ primary: d, mounts }) => {
+                              const pct = d.total_bytes > 0 ? (d.used_bytes / d.total_bytes) * 100 : 0;
+                              const extraCount = mounts.length - 1;
+                              return (
                                 <div
-                                  className="w-full h-1.5 rounded-full overflow-hidden"
-                                  style={{ background: 'var(--md-surface-container)' }}
+                                  key={d.mount_point}
+                                  className="p-2.5 rounded-xl text-[11px] font-mono space-y-1"
+                                  style={{ background: 'var(--md-surface-low)' }}
+                                  title={extraCount > 0 ? mounts.join(', ') : d.mount_point}
                                 >
+                                  <div className="flex justify-between gap-2">
+                                    <span className="font-semibold truncate">
+                                      {d.mount_point}{' '}
+                                      <span className="opacity-60">({d.fs_type})</span>
+                                      {extraCount > 0 && (
+                                        <span
+                                          className="ml-1 text-[10px] px-1.5 py-0.5 rounded-full"
+                                          style={{
+                                            background: 'var(--md-surface-container)',
+                                            color: 'var(--md-on-surface-muted)',
+                                          }}
+                                        >
+                                          +{extraCount}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span className="shrink-0">
+                                      {formatBytes(d.used_bytes)} / {formatBytes(d.total_bytes)}
+                                    </span>
+                                  </div>
                                   <div
-                                    className="h-full rounded-full"
-                                    style={{
-                                      width: `${Math.min(100, pct)}%`,
-                                      background: pct >= 90 ? 'var(--md-offline)' : 'var(--md-primary)',
-                                    }}
-                                  />
+                                    className="w-full h-1.5 rounded-full overflow-hidden"
+                                    style={{ background: 'var(--md-surface-container)' }}
+                                  >
+                                    <div
+                                      className="h-full rounded-full"
+                                      style={{
+                                        width: `${Math.min(100, pct)}%`,
+                                        background: pct >= 90 ? 'var(--md-offline)' : 'var(--md-primary)',
+                                      }}
+                                    />
+                                  </div>
                                 </div>
-                              </div>
-                            );
-                          })}
+                              );
+                            })}
+                          </div>
                         </div>
-                      </div>
-                    )}
+                      );
+                    })()}
 
-                    {/* Network Interfaces */}
-                    {activeNode.host_details.net_interfaces.length > 0 && (
-                      <div className="flex flex-wrap gap-2 pt-1">
-                        {activeNode.host_details.net_interfaces.slice(0, 6).map((iface) => (
-                          <span
-                            key={iface.name}
-                            className="text-[10px] font-mono px-2.5 py-1 rounded-full"
-                            style={{
-                              background: 'var(--md-surface-container)',
-                              color: 'var(--md-on-surface-variant)',
-                            }}
-                          >
-                            <strong>{iface.name}</strong>
-                            {iface.ips.length > 0 ? ` · ${iface.ips[0]}` : ''}
-                            {iface.mac ? ` · ${iface.mac}` : ''}
-                          </span>
-                        ))}
-                      </div>
-                    )}
+                    {/* Network Interfaces (hides virtual Docker/bridge/veth interfaces by default) */}
+                    {activeNode.host_details.net_interfaces.length > 0 && (() => {
+                      const isVirtualIface = (name: string) =>
+                        /^(veth|br-|docker\d*|virbr|lo$|cni|flannel|cali|podman|dummy)/i.test(name);
+                      const allIfaces = activeNode.host_details.net_interfaces;
+                      const physicalIfaces = allIfaces.filter((i) => !isVirtualIface(i.name));
+                      const hiddenCount = allIfaces.length - physicalIfaces.length;
+                      const shown =
+                        showAllInterfaces || physicalIfaces.length === 0
+                          ? allIfaces
+                          : physicalIfaces;
+                      return (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {shown.map((iface) => (
+                              <span
+                                key={iface.name}
+                                className="inline-flex items-center gap-1 text-[10px] font-mono px-2.5 py-1 rounded-full"
+                                style={{
+                                  background: 'var(--md-surface-container)',
+                                  color: 'var(--md-on-surface-variant)',
+                                }}
+                              >
+                                <strong>{iface.name}</strong>
+                                {iface.ips.length > 0 && (
+                                  <>
+                                    <span>·</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => copyValue(iface.ips[0], `IP (${iface.name})`)}
+                                      className="hover:underline cursor-pointer"
+                                      title={locale === 'de' ? 'IP kopieren' : 'Copy IP'}
+                                    >
+                                      {iface.ips[0]}
+                                    </button>
+                                  </>
+                                )}
+                                {iface.mac && (
+                                  <>
+                                    <span>·</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => copyValue(iface.mac, `MAC (${iface.name})`)}
+                                      className="hover:underline cursor-pointer opacity-80"
+                                      title={locale === 'de' ? 'MAC kopieren' : 'Copy MAC'}
+                                    >
+                                      {iface.mac}
+                                    </button>
+                                  </>
+                                )}
+                              </span>
+                            ))}
+                            {hiddenCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setShowAllInterfaces((v) => !v)}
+                                className="text-[10px] font-semibold px-2.5 py-1 rounded-full cursor-pointer hover:underline"
+                                style={{ color: 'var(--md-primary)' }}
+                              >
+                                {showAllInterfaces
+                                  ? locale === 'de'
+                                    ? 'Virtuelle ausblenden'
+                                    : 'Hide virtual'
+                                  : locale === 'de'
+                                    ? `Alle Interfaces anzeigen (+${hiddenCount})`
+                                    : `Show all interfaces (+${hiddenCount})`}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Patch Status & OS Updates */}
@@ -2465,9 +2915,12 @@ export default function App() {
             </div>
           )}
 
-          {route.kind === 'node' && route.tab === 'terminal' && (
-            <TerminalView node={activeNode} nodes={scopedNodes} theme={theme} history={history} />
-          )}
+          {route.kind === 'node' &&
+            (route.tab === 'terminal' || persistentTermNodeId === route.nodeId) && (
+              <div className={route.tab === 'terminal' ? 'h-full' : 'hidden'}>
+                <TerminalView node={activeNode} nodes={scopedNodes} theme={theme} history={history} />
+              </div>
+            )}
 
           {route.kind === 'node' && route.tab === 'checks' && activeNode && (
             <NodeChecksPanel
@@ -2496,7 +2949,12 @@ export default function App() {
           )}
 
           {route.kind === 'node' && route.tab === 'files' && (
-            <FilesView node={activeNode} userRole={user.role} onToast={showToast} />
+            <FilesView
+              node={activeNode}
+              nodes={scopedNodes}
+              userRole={user.role}
+              onToast={showToast}
+            />
           )}
 
           {route.kind === 'node' && route.tab === 'vnc' && (
@@ -2532,6 +2990,7 @@ export default function App() {
         open={cmdkOpen}
         onClose={() => setCmdkOpen(false)}
         nodes={nodes}
+        recentNodeIds={recentNodeIds}
         networkDevices={networkDevices}
         sites={sites}
         userRole={user.role}
@@ -2599,6 +3058,26 @@ export default function App() {
                   desc: locale === 'de' ? 'Standort / Workspace wechseln' : 'Switch Site / Workspace',
                 },
                 {
+                  keys: '?',
+                  desc: locale === 'de' ? 'Tastaturkürzel anzeigen' : 'Show keyboard shortcuts',
+                },
+                {
+                  keys: 'G → O',
+                  desc: locale === 'de' ? 'Zur Übersicht' : 'Go to Overview',
+                },
+                {
+                  keys: 'G → S',
+                  desc: locale === 'de' ? 'Zu Skripte & Automation' : 'Go to Scripts & Automation',
+                },
+                {
+                  keys: 'G → R',
+                  desc: locale === 'de' ? 'Zu Aufzeichnungen' : 'Go to Recordings',
+                },
+                {
+                  keys: 'G → A / N / T',
+                  desc: locale === 'de' ? 'Zu Alerts / Netzwerk / Tunnel' : 'Go to Alerts / Network / Tunnels',
+                },
+                {
                   keys: 'Esc',
                   desc: locale === 'de' ? 'Offene Menüs & Dialoge schließen' : 'Close open menus & dialogs',
                 },
@@ -2621,13 +3100,14 @@ export default function App() {
 
       {toast && (
         <div
-          className="fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-full text-xs font-semibold m3-pop"
+          className="fixed bottom-5 right-5 z-50 px-4 py-2.5 rounded-full text-xs font-semibold inline-flex items-center gap-2 m3-pop"
           style={{
             background: 'var(--md-on-surface)',
             color: 'var(--md-surface)',
             boxShadow: 'var(--md-elev-2)',
           }}
         >
+          <Check className="w-3.5 h-3.5" style={{ color: 'var(--md-online)' }} />
           {toast}
         </div>
       )}

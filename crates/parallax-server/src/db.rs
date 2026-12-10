@@ -531,6 +531,21 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     let _ = sqlx::query("ALTER TABLE scripts ADD COLUMN signature TEXT")
         .execute(pool)
         .await;
+
+    sqlx::query(
+        r#"
+        CREATE TABLE IF NOT EXISTS node_status_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            node_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            timestamp TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_node_status_events_node_ts
+            ON node_status_events(node_id, timestamp);
+        "#,
+    )
+    .execute(pool)
+    .await?;
     let _ = sqlx::query("ALTER TABLE script_runs ADD COLUMN duration_ms INTEGER")
         .execute(pool)
         .await;
@@ -1697,12 +1712,20 @@ pub async fn set_node_status(
     ip_address: Option<&str>,
 ) -> anyhow::Result<()> {
     let now = Utc::now().to_rfc3339();
+    let prev_status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM nodes WHERE id = ?1")
+            .bind(node_id.to_string())
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+
     if let Some(ip) = ip_address {
         sqlx::query(
             "UPDATE nodes SET status = ?1, last_seen = ?2, ip_address = ?3 WHERE id = ?4",
         )
         .bind(status)
-        .bind(now)
+        .bind(&now)
         .bind(ip)
         .bind(node_id.to_string())
         .execute(pool)
@@ -1710,12 +1733,140 @@ pub async fn set_node_status(
     } else {
         sqlx::query("UPDATE nodes SET status = ?1, last_seen = ?2 WHERE id = ?3")
             .bind(status)
-            .bind(now)
+            .bind(&now)
             .bind(node_id.to_string())
             .execute(pool)
             .await?;
     }
+
+    if prev_status.as_deref() != Some(status) {
+        let _ = sqlx::query(
+            "INSERT INTO node_status_events (node_id, status, timestamp) VALUES (?1, ?2, ?3)",
+        )
+        .bind(node_id.to_string())
+        .bind(status)
+        .bind(&now)
+        .execute(pool)
+        .await;
+    }
+
     Ok(())
+}
+
+/// Computes 24 hourly uptime buckets (`"up" | "down" | "partial" | "unknown"`) for every
+/// node over the last 24 hours from `node_status_events` + current `nodes.status`.
+pub async fn get_nodes_uptime_24h(
+    pool: &SqlitePool,
+) -> anyhow::Result<std::collections::HashMap<Uuid, Vec<String>>> {
+    let now = Utc::now();
+    let window_start = now - Duration::hours(24);
+    let cutoff = window_start.to_rfc3339();
+
+    let node_rows = sqlx::query("SELECT id, status, last_seen FROM nodes")
+        .fetch_all(pool)
+        .await?;
+
+    let event_rows = sqlx::query(
+        "SELECT node_id, status, timestamp FROM node_status_events WHERE timestamp >= ?1 ORDER BY timestamp ASC",
+    )
+    .bind(&cutoff)
+    .fetch_all(pool)
+    .await?;
+
+    let mut events_by_node: std::collections::HashMap<String, Vec<(DateTime<Utc>, String)>> =
+        std::collections::HashMap::new();
+    for row in event_rows {
+        let nid: String = row.try_get("node_id")?;
+        let st: String = row.try_get("status")?;
+        let ts_str: String = row.try_get("timestamp")?;
+        if let Ok(dt) = DateTime::parse_from_rfc3339(&ts_str) {
+            events_by_node
+                .entry(nid)
+                .or_default()
+                .push((dt.with_timezone(&Utc), st));
+        }
+    }
+
+    let mut result = std::collections::HashMap::new();
+    for row in node_rows {
+        let nid_str: String = row.try_get("id")?;
+        let Ok(nid) = Uuid::parse_str(&nid_str) else {
+            continue;
+        };
+        let cur_status: String = row.try_get("status")?;
+        let evs = events_by_node.get(&nid_str);
+
+        // Determine state just before window_start
+        let prior: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM node_status_events WHERE node_id = ?1 AND timestamp < ?2 ORDER BY timestamp DESC LIMIT 1",
+        )
+        .bind(&nid_str)
+        .bind(&cutoff)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
+
+        let mut buckets = Vec::with_capacity(24);
+        let mut running_state = prior.or_else(|| {
+            if evs.map(|v| v.is_empty()).unwrap_or(true) {
+                Some(cur_status.clone())
+            } else {
+                None
+            }
+        });
+
+        for h in 0..24 {
+            let b_start = window_start + Duration::hours(h);
+            let b_end = b_start + Duration::hours(1);
+            let mut saw_up = false;
+            let mut saw_down = false;
+
+            if let Some(ref st) = running_state {
+                if st == "online" {
+                    saw_up = true;
+                } else {
+                    saw_down = true;
+                }
+            }
+
+            if let Some(list) = evs {
+                for (ts, st) in list {
+                    if *ts >= b_start && *ts < b_end {
+                        if st == "online" {
+                            saw_up = true;
+                        } else {
+                            saw_down = true;
+                        }
+                        running_state = Some(st.clone());
+                    }
+                }
+            }
+
+            let label = match (saw_up, saw_down) {
+                (true, false) => "up",
+                (false, true) => "down",
+                (true, true) => "partial",
+                (false, false) => "unknown",
+            };
+            buckets.push(label.to_string());
+        }
+
+        // Always reflect live status in the current (last) bucket
+        if let Some(last) = buckets.last_mut() {
+            if cur_status == "online" && *last == "down" {
+                *last = "partial".to_string();
+            } else if cur_status == "online" && *last == "unknown" {
+                *last = "up".to_string();
+            } else if cur_status != "online" && *last == "up" {
+                *last = "partial".to_string();
+            }
+        }
+
+        result.insert(nid, buckets);
+    }
+
+    Ok(result)
 }
 
 pub async fn update_node_metadata(

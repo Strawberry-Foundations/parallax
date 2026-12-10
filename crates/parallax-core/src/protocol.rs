@@ -218,6 +218,11 @@ pub enum ControlMessage {
         subnet: String,
         hosts: Vec<DiscoveredHost>,
     },
+    /// Collect a read-only diagnostic support bundle (`uname`, `df`, `ip`, `ss`, `journalctl`).
+    /// Answered with `ControlMessage::ActionResult { request_id, success, message }`.
+    CollectSupportBundle {
+        request_id: Uuid,
+    },
 }
 
 /// Typed monitoring probes executed natively by the agent.
@@ -460,7 +465,21 @@ pub struct PtyResize {
 pub enum FileRequest {
     List { path: String },
     Download { path: String },
-    Upload { path: String, data: Vec<u8> },
+    Upload {
+        path: String,
+        data: Vec<u8>,
+        /// When true and `path` already exists, copy it to `<path>.bak` before overwriting.
+        #[serde(default)]
+        backup: bool,
+    },
+    /// Read incremental bytes from a file for live log tailing.
+    Tail {
+        path: String,
+        #[serde(default)]
+        offset: Option<u64>,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+    },
 }
 
 /// Metadata for a single directory entry.
@@ -480,6 +499,11 @@ pub enum FileResponse {
     Entries { path: String, entries: Vec<FileEntry> },
     FileData { name: String, data: Vec<u8> },
     Uploaded { path: String, bytes: usize },
+    TailData {
+        content: String,
+        next_offset: u64,
+        file_size: u64,
+    },
     Error { message: String },
 }
 
