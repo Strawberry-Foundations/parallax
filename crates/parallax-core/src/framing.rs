@@ -107,6 +107,8 @@ where
 pub enum PtyFrame {
     Data(Vec<u8>),
     Resize(PtyResize),
+    /// Explicitly terminate the PTY session (do not keep it detached for resume).
+    Terminate,
 }
 
 /// Binary framing for agent-to-server PTY stdout with echo-state flag so the
@@ -122,6 +124,7 @@ pub enum PtyOutputFrame {
 const PTY_TAG_DATA: u8 = 0x00;
 const PTY_TAG_RESIZE: u8 = 0x01;
 const PTY_TAG_SENSITIVE_DATA: u8 = 0x02;
+const PTY_TAG_TERMINATE: u8 = 0x03;
 const MAX_PTY_DATA_BYTES: usize = 1024 * 1024;
 
 pub async fn write_pty_output_frame<W>(
@@ -219,6 +222,9 @@ where
             buf[3..5].copy_from_slice(&resize.rows.to_be_bytes());
             writer.write_all(&buf).await?;
         }
+        PtyFrame::Terminate => {
+            writer.write_all(&[PTY_TAG_TERMINATE]).await?;
+        }
     }
     writer.flush().await?;
     Ok(())
@@ -274,6 +280,7 @@ where
             let rows = u16::from_be_bytes([dims[2], dims[3]]);
             Ok(Some(PtyFrame::Resize(PtyResize { cols, rows })))
         }
+        PTY_TAG_TERMINATE => Ok(Some(PtyFrame::Terminate)),
         other => Err(ProtocolError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("unknown PTY frame tag: {other:#x}"),

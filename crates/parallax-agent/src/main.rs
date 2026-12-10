@@ -209,7 +209,11 @@ async fn enroll_with_server(server: &str, enroll_token: &str) -> anyhow::Result<
     Ok(enrolled)
 }
 
-async fn dispatch_inbound_stream(mut stream: yamux::Stream, policy_path: PathBuf) {
+async fn dispatch_inbound_stream(
+    mut stream: yamux::Stream,
+    policy_path: PathBuf,
+    pty_registry: Arc<pty::PtySessionRegistry>,
+) {
     let header: StreamOpenHeader = match read_json_frame(&mut stream, MAX_CONTROL_FRAME_BYTES).await
     {
         Ok(Some(h)) => h,
@@ -223,10 +227,16 @@ async fn dispatch_inbound_stream(mut stream: yamux::Stream, policy_path: PathBuf
     let pol = policy::load_policy(&policy_path);
 
     match header {
-        StreamOpenHeader::Pty { cols, rows, .. } => {
+        StreamOpenHeader::Pty {
+            cols,
+            rows,
+            session_id,
+            ..
+        } => {
             // Ignore any server-supplied `shell`, `mode`, or `user`: terminal policy is
             // strictly controlled by the local root-owned policy file on this client.
-            pty::handle_pty_stream(stream, cols, rows, &pol.terminal).await;
+            pty::handle_pty_stream(stream, cols, rows, session_id, &pol.terminal, pty_registry)
+                .await;
         }
         StreamOpenHeader::Tunnel(req) => {
             if !pol.features.tunnels {
@@ -276,6 +286,7 @@ async fn run_session(
     node_token: &str,
     telemetry_interval_secs: u64,
     policy_path: &Path,
+    pty_registry: &Arc<pty::PtySessionRegistry>,
     collector: &mut TelemetryCollector,
     log_buffer: &LogRingBuffer,
     handshake_ok: &Arc<AtomicBool>,
@@ -699,7 +710,8 @@ async fn run_session(
                 match inbound_stream {
                     Some(stream) => {
                         let pol_path = policy_path.to_path_buf();
-                        tokio::spawn(dispatch_inbound_stream(stream, pol_path));
+                        let reg = pty_registry.clone();
+                        tokio::spawn(dispatch_inbound_stream(stream, pol_path, reg));
                     }
                     None => {
                         return SessionExit::Error(anyhow!("yamux session terminated"));
@@ -732,6 +744,7 @@ async fn main() -> anyhow::Result<()> {
         println!("Wrote default policy file to {}", policy_path.display());
         return Ok(());
     }
+    policy::ensure_default_policy_file(&policy_path);
     let state_path = resolve_state_file(args.state_file.as_deref());
     let saved_state = load_agent_state(&state_path);
 
@@ -793,6 +806,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let mut collector = TelemetryCollector::new();
+    let pty_registry = Arc::new(pty::PtySessionRegistry::new());
     let mut backoff = Duration::from_secs(1);
     let max_backoff = Duration::from_secs(30);
 
@@ -803,6 +817,7 @@ async fn main() -> anyhow::Result<()> {
             &node_token,
             args.telemetry_interval,
             &policy_path,
+            &pty_registry,
             &mut collector,
             &log_buffer,
             &handshake_ok,

@@ -71,8 +71,8 @@ export function UpdatesView({
       if (res.dispatched.length > 0) {
         onToast(
           isDe
-            ? `Agent-Update${verLabel} an ${res.dispatched.length} Gerät(e) gesendet — Neustart mit Rollback-Schutz läuft.`
-            : `Dispatched agent update${verLabel} to ${res.dispatched.length} device(s) — restarting with rollback protection.`
+            ? `Agent-Update${verLabel} an ${res.dispatched.length} Gerät(e) gesendet.`
+            : `Dispatched agent update${verLabel} to ${res.dispatched.length} device(s).`
         );
       } else if (res.missing_binary && res.missing_binary.length > 0) {
         onToast(
@@ -149,11 +149,7 @@ export function UpdatesView({
             {isDe ? 'Server-Version:' : 'Server version:'}{' '}
             <code className="font-mono font-bold" style={{ color: 'var(--md-primary)' }}>
               v{serverVersion}
-            </code>{' '}
-            ·{' '}
-            {isDe
-              ? 'Wählt automatisch das passende Binary pro OS/Arch aus dem Release-Store inkl. SHA-256 & Rollback.'
-              : 'Automatically selects the matching binary per OS/arch from the Release Store with SHA-256 & rollback.'}
+            </code>
           </p>
         </div>
         <span

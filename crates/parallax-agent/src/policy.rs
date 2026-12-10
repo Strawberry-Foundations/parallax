@@ -53,6 +53,8 @@ pub struct TerminalPolicy {
     pub mode: TerminalMode,
     pub user: Option<String>,
     pub shell: Option<String>,
+    /// Seconds to keep a detached PTY alive for seamless reconnect/resume (`0` disables detach).
+    pub detach_timeout_secs: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -99,6 +101,7 @@ impl AgentPolicy {
                 mode: TerminalMode::Login,
                 user: None,
                 shell: None,
+                detach_timeout_secs: 600,
             },
             scripts: ScriptsPolicy {
                 enabled: false,
@@ -131,6 +134,7 @@ impl AgentPolicy {
                 mode: TerminalMode::Login,
                 user: None,
                 shell: None,
+                detach_timeout_secs: 0,
             },
             scripts: ScriptsPolicy {
                 enabled: false,
@@ -200,6 +204,7 @@ struct RawTerminal {
     mode: Option<String>,
     user: Option<String>,
     shell: Option<String>,
+    detach_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -370,6 +375,11 @@ pub fn parse_policy_str(raw_text: &str, source: String) -> Result<AgentPolicy, S
             mode,
             user,
             shell,
+            detach_timeout_secs: parsed
+                .terminal
+                .detach_timeout_secs
+                .unwrap_or(defaults.terminal.detach_timeout_secs)
+                .min(86400),
         },
         scripts: ScriptsPolicy {
             enabled: scripts_enabled,
@@ -422,6 +432,8 @@ enabled = true
 # "user"  = login shell as a specific local user (requires `user = "..."`)
 # "shell" = direct shell as the agent process user (DANGEROUS if agent runs as root)
 mode = "login"
+# Keep detached PTY sessions alive for seamless reconnect (0 = terminate immediately on disconnect)
+detach_timeout_secs = 600
 # user = "ops"
 # shell = "/bin/bash"
 
@@ -461,6 +473,25 @@ pub fn write_default_policy_file(path: &Path) -> anyhow::Result<()> {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
+}
+
+/// Automatically creates `/etc/parallax/policy.toml` (mode `0600`) on startup if it
+/// does not exist yet and the agent has permission (root on Unix).
+pub fn ensure_default_policy_file(path: &Path) {
+    if path.exists() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if !is_root {
+            return;
+        }
+    }
+    match write_default_policy_file(path) {
+        Ok(()) => info!(path = %path.display(), "created default local policy file"),
+        Err(err) => warn!(path = %path.display(), "could not auto-create default policy file: {err:#}"),
+    }
 }
 
 #[cfg(test)]

@@ -2033,7 +2033,7 @@ export default function App() {
                           Prüfen
                         </button>
                       )}
-                      {user.role === 'admin' && (
+                      {(user.role === 'admin' || user.extra_permissions?.includes('updates.manage')) && (
                         <button
                           disabled={activeNode.status !== 'online' || updatingOs}
                           onClick={async () => {
@@ -2401,19 +2401,10 @@ export default function App() {
                           className="text-[10px] font-mono break-all"
                           style={{ color: 'var(--md-on-surface-muted)' }}
                         >
-                          {locale === 'de' ? 'Quelle' : 'Source'}: {activeNode.agent_policy.source}
+                          {activeNode.agent_policy.source}
                         </div>
                       </div>
                     ) : null}
-
-                    <p
-                      className="text-[11px] leading-snug"
-                      style={{ color: 'var(--md-on-surface-muted)' }}
-                    >
-                      {locale === 'de'
-                        ? 'Nur lokal auf dem Client über /etc/parallax/policy.toml (root-only) konfigurierbar. Die Web UI zeigt diese Richtlinie schreibgeschützt an.'
-                        : 'Configured exclusively on the client in /etc/parallax/policy.toml (root-only). Read-only in the Web UI.'}
-                    </p>
                   </div>
 
                   {/* Wake-on-LAN & MAC Address */}
@@ -2475,7 +2466,7 @@ export default function App() {
           )}
 
           {route.kind === 'node' && route.tab === 'terminal' && (
-            <TerminalView node={activeNode} theme={theme} history={history} />
+            <TerminalView node={activeNode} nodes={scopedNodes} theme={theme} history={history} />
           )}
 
           {route.kind === 'node' && route.tab === 'checks' && activeNode && (

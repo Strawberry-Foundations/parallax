@@ -125,6 +125,9 @@ pub struct AppState {
     pub pending_actions: Arc<RwLock<HashMap<Uuid, oneshot::Sender<ActionOutcome>>>>,
     pub pending_containers: Arc<RwLock<HashMap<Uuid, oneshot::Sender<ContainersOutcome>>>>,
     pub pending_scans: Arc<RwLock<HashMap<Uuid, oneshot::Sender<SubnetScanOutcome>>>>,
+    /// Maps PTY session_id -> (owner_user_id, node_id) so only the owning operator
+    /// can re-attach to a detached PTY session on the same node.
+    pub terminal_session_owners: Arc<RwLock<HashMap<Uuid, (Uuid, Uuid)>>>,
 }
 
 impl AppState {
@@ -156,6 +159,7 @@ impl AppState {
             pending_actions: Arc::new(RwLock::new(HashMap::new())),
             pending_containers: Arc::new(RwLock::new(HashMap::new())),
             pending_scans: Arc::new(RwLock::new(HashMap::new())),
+            terminal_session_owners: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 

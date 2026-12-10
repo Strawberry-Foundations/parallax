@@ -29,6 +29,9 @@ pub enum StreamOpenHeader {
         /// Deprecated: ignored by agents >= 0.1.6 (terminal user is agent-local policy).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
+        /// Optional stable session ID for PTY detach/resume across transient disconnects.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<Uuid>,
     },
     Tunnel(TunnelRequest),
     FileTransfer,

@@ -343,11 +343,6 @@ export function SettingsView({
                   <h2 className="text-xl m3-display">
                     {isDe ? 'Binary-Hosting & Auto-Update' : 'Binary Hosting & Auto-Update'}
                   </h2>
-                  <p className="text-xs mt-0.5" style={{ color: 'var(--md-on-surface-variant)' }}>
-                    {isDe
-                      ? 'Lokaler Release-Speicher auf diesem Server — funktioniert auch in isolierten VLANs ohne GitHub-Zugang.'
-                      : 'Local release store hosted directly by this server — works in air-gapped VLANs without GitHub access.'}
-                  </p>
                 </div>
 
                 {/* Global Auto-Update Toggle */}

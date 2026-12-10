@@ -780,32 +780,34 @@ export function DashboardView({
                   {t('dash.runScript')}
                 </button>
               )}
-              {user.role === 'admin' && (
-                <>
-                  <button
-                    onClick={async () => {
-                      if (
-                        !confirm(
-                          isDe
-                            ? `OS-Updates auf ${selectedIds.length} Gerät(en) installieren?`
-                            : `Install OS updates on ${selectedIds.length} device(s)?`
-                        )
-                      )
-                        return;
-                      onToast(
+              {(user.role === 'admin' || user.extra_permissions?.includes('updates.manage')) && (
+                <button
+                  onClick={async () => {
+                    if (
+                      !confirm(
                         isDe
-                          ? `Starte OS-Updates auf ${selectedIds.length} Gerät(en)…`
-                          : `Starting OS updates on ${selectedIds.length} device(s)…`
-                      );
-                      await Promise.allSettled(selectedIds.map((id) => api.installNodeUpdates(id)));
-                      onToast(isDe ? 'OS-Updates abgeschlossen.' : 'OS updates finished.');
-                      onRefreshNodes();
-                    }}
-                    className="m3-btn-tonal px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
-                  >
-                    <Download className="w-3.5 h-3.5" />
-                    OS Updates
-                  </button>
+                          ? `OS-Updates auf ${selectedIds.length} Gerät(en) installieren?`
+                          : `Install OS updates on ${selectedIds.length} device(s)?`
+                      )
+                    )
+                      return;
+                    onToast(
+                      isDe
+                        ? `Starte OS-Updates auf ${selectedIds.length} Gerät(en)…`
+                        : `Starting OS updates on ${selectedIds.length} device(s)…`
+                    );
+                    await Promise.allSettled(selectedIds.map((id) => api.installNodeUpdates(id)));
+                    onToast(isDe ? 'OS-Updates abgeschlossen.' : 'OS updates finished.');
+                    onRefreshNodes();
+                  }}
+                  className="m3-btn-tonal px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  OS Updates
+                </button>
+              )}
+              {(user.role === 'admin' || user.extra_permissions?.includes('nodes.manage')) && (
+                <>
                   <select
                     defaultValue="__placeholder__"
                     onChange={(e) => {

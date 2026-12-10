@@ -1311,6 +1311,7 @@ struct TerminalQuery {
     cols: Option<u16>,
     rows: Option<u16>,
     shell: Option<String>,
+    resume: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -1318,6 +1319,8 @@ struct TerminalQuery {
 enum BrowserTerminalControl {
     Resize { cols: u16, rows: u16 },
     Ping,
+    Terminate,
+    Broadcast { active: bool, targets: usize },
 }
 
 async fn ensure_node_access(
@@ -1378,30 +1381,77 @@ async fn ws_terminal_handler(
     let shell = query.shell;
     let ip = peer_addr.ip().to_string();
 
+    // Verify ownership if the client requests resuming a detached PTY session.
+    let (pty_session_id, resumed) = if let Some(requested_id) = query.resume {
+        let owns = state
+            .terminal_session_owners
+            .read()
+            .await
+            .get(&requested_id)
+            .map(|&(owner_uid, target_nid)| owner_uid == user.id && target_nid == node_id)
+            .unwrap_or(false);
+        if owns {
+            (requested_id, true)
+        } else {
+            let fresh = Uuid::new_v4();
+            state
+                .terminal_session_owners
+                .write()
+                .await
+                .insert(fresh, (user.id, node_id));
+            (fresh, false)
+        }
+    } else {
+        let fresh = Uuid::new_v4();
+        state
+            .terminal_session_owners
+            .write()
+            .await
+            .insert(fresh, (user.id, node_id));
+        (fresh, false)
+    };
+
     db::write_audit_log(
         &state.db,
         Some(user.id),
         &user.username,
-        "terminal.open",
+        if resumed { "terminal.resume" } else { "terminal.open" },
         &node_id.to_string(),
         Some(&ip),
-        &format!("hostname={} {}x{}", agent.hostname, cols, rows),
+        &format!("hostname={} {}x{} session={}", agent.hostname, cols, rows, pty_session_id),
     )
     .await;
 
     ws.on_upgrade(move |socket| {
-        handle_terminal_ws(state, agent, socket, cols, rows, user.username, shell)
+        handle_terminal_ws(
+            state,
+            agent,
+            socket,
+            cols,
+            rows,
+            user.id,
+            user.username,
+            ip,
+            shell,
+            pty_session_id,
+            resumed,
+        )
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_terminal_ws(
     state: AppState,
     agent: ConnectedAgent,
     mut ws: WebSocket,
     cols: u16,
     rows: u16,
+    owner_user_id: Uuid,
     user_id: String,
+    client_ip: String,
     shell: Option<String>,
+    pty_session_id: Uuid,
+    resumed: bool,
 ) {
     let mut pty_stream = match agent.yamux.open_stream().await {
         Ok(s) => s,
@@ -1422,6 +1472,7 @@ async fn handle_terminal_ws(
         shell: None,
         mode: None,
         user: None,
+        session_id: Some(pty_session_id),
     };
     if let Err(err) = write_json_frame(&mut pty_stream, &header, MAX_CONTROL_FRAME_BYTES).await {
         let _ = ws
@@ -1463,6 +1514,14 @@ async fn handle_terminal_ws(
             return;
         }
     }
+
+    // Notify the browser of the stable PTY session ID so it can seamlessly resume after a drop.
+    let session_ctrl = serde_json::json!({
+        "type": "session",
+        "session_id": pty_session_id,
+        "resumed": resumed,
+    });
+    let _ = ws.send(WsMessage::Text(session_ctrl.to_string().into())).await;
 
     let session_id = Uuid::new_v4();
     let mut recorder = match AsciicastRecorder::create(&state.recordings_dir, session_id, cols, rows)
@@ -1572,6 +1631,31 @@ async fn handle_terminal_ws(
                             }
                             Ok(BrowserTerminalControl::Ping) => {
                                 // Client-side keepalive; nothing to forward to PTY.
+                            }
+                            Ok(BrowserTerminalControl::Terminate) => {
+                                let _ = write_pty_frame(&mut pty_write, &PtyFrame::Terminate).await;
+                                state
+                                    .terminal_session_owners
+                                    .write()
+                                    .await
+                                    .remove(&pty_session_id);
+                                break;
+                            }
+                            Ok(BrowserTerminalControl::Broadcast { active, targets }) => {
+                                db::write_audit_log(
+                                    &state.db,
+                                    Some(owner_user_id),
+                                    &user_id,
+                                    if active {
+                                        "terminal.broadcast_start"
+                                    } else {
+                                        "terminal.broadcast_stop"
+                                    },
+                                    &agent.node_id.to_string(),
+                                    Some(&client_ip),
+                                    &format!("hostname={} targets={}", agent.hostname, targets),
+                                )
+                                .await;
                             }
                             Err(_) => {
                                 if write_pty_frame(&mut pty_write, &PtyFrame::Data(text.as_bytes().to_vec()))
@@ -4016,7 +4100,7 @@ async fn upload_release_artifact(
     if deploy_ok {
         actor_name = "ci-deploy".to_string();
     } else if let Some(user) = resolve_auth_user(&state, &headers).await {
-        if let Err(resp) = user.require(Role::Admin) {
+        if let Err(resp) = user.require_permission("updates.manage") {
             return resp;
         }
         actor_name = user.username;
@@ -4090,7 +4174,7 @@ async fn sync_github_releases(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Json(req): Json<SyncGitHubRequest>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("updates.manage") {
         return resp;
     }
 
@@ -5415,7 +5499,7 @@ async fn install_node_updates(
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     Path(node_id): Path<Uuid>,
 ) -> Response {
-    if let Err(resp) = user.require(Role::Admin) {
+    if let Err(resp) = user.require_permission("updates.manage") {
         return resp;
     }
     if let Err(resp) = ensure_node_access(&state, &user, node_id).await {

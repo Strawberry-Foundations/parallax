@@ -583,11 +583,7 @@ export function ScriptsView({
                 <input
                   value={edSignature}
                   onChange={(e) => setEdSignature(e.target.value)}
-                  placeholder={
-                    isDe
-                      ? 'Base64 Ed25519-Signatur einfügen (erforderlich auf abgesicherten Clients)'
-                      : 'Paste base64 Ed25519 signature (required by hardened clients)'
-                  }
+                  placeholder={isDe ? 'Base64 Ed25519-Signatur' : 'Base64 Ed25519 signature'}
                   className="m3-input w-full px-3.5 py-2 text-xs font-mono"
                 />
               </div>
