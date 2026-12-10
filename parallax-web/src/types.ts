@@ -152,6 +152,18 @@ export interface ScheduledJobRecord {
   created_at: string;
 }
 
+export interface AgentPolicyReport {
+  source: string;
+  error?: string | null;
+  terminal_enabled: boolean;
+  terminal_mode: 'login' | 'user' | 'shell' | string;
+  terminal_user?: string | null;
+  scripts_enabled: boolean;
+  scripts_allow_unsigned: boolean;
+  trusted_keys: string[];
+  features: Record<string, boolean>;
+}
+
 export interface NodeSummary {
   id: string;
   hostname: string;
@@ -170,8 +182,7 @@ export interface NodeSummary {
   tunnel_presets?: TunnelPreset[];
   mac_address?: string | null;
   host_details?: HostDetails | null;
-  terminal_mode?: 'login' | 'user' | 'root' | string;
-  terminal_user?: string | null;
+  agent_policy?: AgentPolicyReport | null;
   check_status?: 'pass' | 'warn' | 'fail' | string | null;
   telemetry: TelemetryPayload | null;
 }
@@ -307,6 +318,7 @@ export interface ScriptRecord {
   env_vars: ScriptEnvVar[];
   timeout_secs: number;
   is_builtin: boolean;
+  signature?: string | null;
   created_at: string;
 }
 

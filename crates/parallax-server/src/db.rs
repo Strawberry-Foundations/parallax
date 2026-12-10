@@ -3,8 +3,8 @@ use std::str::FromStr;
 use anyhow::Context;
 use chrono::{DateTime, Duration, Utc};
 use parallax_core::{
-    EnrollRequest, EnrollResponse, HostDetails, NodeSummary, ScriptEnvVar, ScriptRecord,
-    ScriptRunRecord, SiteSummary, TerminalSessionSummary, TunnelPreset,
+    AgentPolicyReport, EnrollRequest, EnrollResponse, HostDetails, NodeSummary, ScriptEnvVar,
+    ScriptRecord, ScriptRunRecord, SiteSummary, TerminalSessionSummary, TunnelPreset,
 };
 use rand::Rng;
 use serde::Serialize;
@@ -487,6 +487,9 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
     let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN host_details TEXT")
         .execute(pool)
         .await;
+    let _ = sqlx::query("ALTER TABLE nodes ADD COLUMN agent_policy_json TEXT")
+        .execute(pool)
+        .await;
     let _ = sqlx::query("ALTER TABLE alert_rules ADD COLUMN remediation_script_id TEXT")
         .execute(pool)
         .await;
@@ -523,6 +526,9 @@ async fn run_migrations(pool: &SqlitePool) -> anyhow::Result<()> {
         .execute(pool)
         .await;
     let _ = sqlx::query("ALTER TABLE scripts ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0")
+        .execute(pool)
+        .await;
+    let _ = sqlx::query("ALTER TABLE scripts ADD COLUMN signature TEXT")
         .execute(pool)
         .await;
     let _ = sqlx::query("ALTER TABLE script_runs ADD COLUMN duration_ms INTEGER")
@@ -1743,8 +1749,6 @@ pub async fn update_node_fields(
     notes: Option<&str>,
     tunnel_presets: Option<&[TunnelPreset]>,
     mac_address: Option<Option<&str>>,
-    terminal_mode: Option<&str>,
-    terminal_user: Option<Option<&str>>,
 ) -> anyhow::Result<bool> {
     let exists: Option<String> = sqlx::query_scalar("SELECT id FROM nodes WHERE id = ?1")
         .bind(node_id.to_string())
@@ -1791,34 +1795,22 @@ pub async fn update_node_fields(
             .execute(pool)
             .await?;
     }
-    if let Some(mode) = terminal_mode {
-        sqlx::query("UPDATE nodes SET terminal_mode = ?1 WHERE id = ?2")
-            .bind(mode)
-            .bind(node_id.to_string())
-            .execute(pool)
-            .await?;
-    }
-    if let Some(tuser) = terminal_user {
-        sqlx::query("UPDATE nodes SET terminal_user = ?1 WHERE id = ?2")
-            .bind(tuser)
-            .bind(node_id.to_string())
-            .execute(pool)
-            .await?;
-    }
 
     Ok(true)
 }
 
-pub async fn get_node_terminal_config(
+pub async fn update_node_policy(
     pool: &SqlitePool,
     node_id: Uuid,
-) -> anyhow::Result<(String, Option<String>)> {
-    let row: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT terminal_mode, terminal_user FROM nodes WHERE id = ?1")
-            .bind(node_id.to_string())
-            .fetch_optional(pool)
-            .await?;
-    Ok(row.unwrap_or_else(|| ("login".to_string(), None)))
+    policy: &AgentPolicyReport,
+) -> anyhow::Result<()> {
+    let json = serde_json::to_string(policy)?;
+    sqlx::query("UPDATE nodes SET agent_policy_json = ?1 WHERE id = ?2")
+        .bind(json)
+        .bind(node_id.to_string())
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 pub async fn delete_node(pool: &SqlitePool, node_id: Uuid) -> anyhow::Result<bool> {
@@ -1871,7 +1863,7 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
         r#"
         SELECT id, hostname, os_info, arch, ip_address, tags, status, last_seen, maintenance_until,
                agent_version, group_id, site_id, notes, tunnel_presets, mac_address, host_details,
-               terminal_mode, terminal_user
+               agent_policy_json
         FROM nodes
         ORDER BY hostname ASC
         "#,
@@ -1899,6 +1891,10 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
         let host_details: Option<HostDetails> = details_json
             .as_deref()
             .and_then(|j| serde_json::from_str(j).ok());
+        let policy_json: Option<String> = row.try_get("agent_policy_json").ok().flatten();
+        let agent_policy: Option<AgentPolicyReport> = policy_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok());
 
         nodes.push(NodeSummary {
             id: Uuid::parse_str(&id_str)?,
@@ -1918,10 +1914,7 @@ pub async fn list_nodes(pool: &SqlitePool) -> anyhow::Result<Vec<NodeSummary>> {
             tunnel_presets,
             mac_address: row.try_get("mac_address").ok().flatten(),
             host_details,
-            terminal_mode: row
-                .try_get::<String, _>("terminal_mode")
-                .unwrap_or_else(|_| "login".to_string()),
-            terminal_user: row.try_get("terminal_user").ok().flatten(),
+            agent_policy,
             check_status: None,
             telemetry: None,
         });
@@ -2152,6 +2145,7 @@ pub async fn create_script(
     env_vars: &[ScriptEnvVar],
     timeout_secs: u64,
     is_builtin: bool,
+    signature: Option<&str>,
 ) -> anyhow::Result<ScriptRecord> {
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
@@ -2168,11 +2162,15 @@ pub async fn create_script(
     let args_json = serde_json::to_string(default_args)?;
     let env_json = serde_json::to_string(env_vars)?;
     let timeout = timeout_secs.clamp(5, 3600);
+    let sig_clean = signature
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     sqlx::query(
         r#"
-        INSERT INTO scripts (id, name, description, content, category, shell, default_args, env_vars, timeout_secs, is_builtin, created_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        INSERT INTO scripts (id, name, description, content, category, shell, default_args, env_vars, timeout_secs, is_builtin, signature, created_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
         "#,
     )
     .bind(id.to_string())
@@ -2185,6 +2183,7 @@ pub async fn create_script(
     .bind(env_json)
     .bind(timeout as i64)
     .bind(if is_builtin { 1i64 } else { 0i64 })
+    .bind(&sig_clean)
     .bind(&now)
     .execute(pool)
     .await?;
@@ -2200,6 +2199,7 @@ pub async fn create_script(
         env_vars: env_vars.to_vec(),
         timeout_secs: timeout,
         is_builtin,
+        signature: sig_clean,
         created_at: now,
     })
 }
@@ -2216,16 +2216,21 @@ pub async fn update_script(
     default_args: &[String],
     env_vars: &[ScriptEnvVar],
     timeout_secs: u64,
+    signature: Option<&str>,
 ) -> anyhow::Result<bool> {
     let args_json = serde_json::to_string(default_args)?;
     let env_json = serde_json::to_string(env_vars)?;
     let timeout = timeout_secs.clamp(5, 3600);
+    let sig_clean = signature
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let res = sqlx::query(
         r#"
         UPDATE scripts
         SET name = ?1, description = ?2, content = ?3, category = ?4, shell = ?5,
-            default_args = ?6, env_vars = ?7, timeout_secs = ?8
-        WHERE id = ?9
+            default_args = ?6, env_vars = ?7, timeout_secs = ?8, signature = ?9
+        WHERE id = ?10
         "#,
     )
     .bind(name)
@@ -2236,6 +2241,7 @@ pub async fn update_script(
     .bind(args_json)
     .bind(env_json)
     .bind(timeout as i64)
+    .bind(&sig_clean)
     .bind(script_id.to_string())
     .execute(pool)
     .await?;
@@ -2253,7 +2259,7 @@ pub async fn delete_script(pool: &SqlitePool, script_id: Uuid) -> anyhow::Result
 pub async fn list_scripts(pool: &SqlitePool) -> anyhow::Result<Vec<ScriptRecord>> {
     let rows = sqlx::query(
         r#"
-        SELECT id, name, description, content, category, shell, default_args, env_vars, timeout_secs, is_builtin, created_at
+        SELECT id, name, description, content, category, shell, default_args, env_vars, timeout_secs, is_builtin, signature, created_at
         FROM scripts
         ORDER BY is_builtin ASC, category ASC, created_at DESC
         "#,
@@ -2279,6 +2285,7 @@ pub async fn list_scripts(pool: &SqlitePool) -> anyhow::Result<Vec<ScriptRecord>
             env_vars: serde_json::from_str(&env_json).unwrap_or_default(),
             timeout_secs: timeout.max(5) as u64,
             is_builtin: builtin != 0,
+            signature: row.try_get("signature").ok().flatten(),
             created_at: row.try_get("created_at")?,
         });
     }
@@ -3380,7 +3387,7 @@ async fn seed_builtin_scripts(pool: &SqlitePool) -> anyhow::Result<()> {
     ];
 
     for (name, desc, cat, shell, timeout, content) in builtins {
-        let _ = create_script(pool, name, desc, content, cat, shell, &[], &[], *timeout, true).await;
+        let _ = create_script(pool, name, desc, content, cat, shell, &[], &[], *timeout, true, None).await;
     }
     Ok(())
 }

@@ -2,6 +2,7 @@ mod containers;
 mod discovery;
 mod files;
 mod log_buffer;
+mod policy;
 mod pty;
 mod scripts;
 mod system;
@@ -19,8 +20,9 @@ use anyhow::{anyhow, Context};
 use clap::Parser;
 use futures_util::AsyncReadExt;
 use parallax_core::{
-    read_control_message, read_json_frame, write_control_message, ControlMessage, EnrollRequest,
-    EnrollResponse, StreamOpenHeader, WsByteStream, YamuxSession, MAX_CONTROL_FRAME_BYTES,
+    read_control_message, read_json_frame, write_control_message, write_json_frame, ControlMessage,
+    EnrollRequest, EnrollResponse, StreamOpenAck, StreamOpenHeader, WsByteStream, YamuxSession,
+    MAX_CONTROL_FRAME_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -121,6 +123,15 @@ struct Args {
     /// Interval in seconds between telemetry pushes.
     #[arg(long, env = "PARALLAX_TELEMETRY_INTERVAL", default_value_t = 2)]
     telemetry_interval: u64,
+
+    /// Path to local root-owned security policy TOML file
+    /// (defaults to /etc/parallax/policy.toml on Unix or C:\ProgramData\Parallax\policy.toml on Windows).
+    #[arg(long, env = "PARALLAX_POLICY_FILE")]
+    policy_file: Option<PathBuf>,
+
+    /// Write a documented default policy.toml at --policy-file (if it does not exist yet) and exit.
+    #[arg(long, default_value_t = false)]
+    init_policy: bool,
 }
 
 enum SessionExit {
@@ -198,7 +209,7 @@ async fn enroll_with_server(server: &str, enroll_token: &str) -> anyhow::Result<
     Ok(enrolled)
 }
 
-async fn dispatch_inbound_stream(mut stream: yamux::Stream) {
+async fn dispatch_inbound_stream(mut stream: yamux::Stream, policy_path: PathBuf) {
     let header: StreamOpenHeader = match read_json_frame(&mut stream, MAX_CONTROL_FRAME_BYTES).await
     {
         Ok(Some(h)) => h,
@@ -209,20 +220,44 @@ async fn dispatch_inbound_stream(mut stream: yamux::Stream) {
         }
     };
 
+    let pol = policy::load_policy(&policy_path);
+
     match header {
-        StreamOpenHeader::Pty {
-            cols,
-            rows,
-            shell,
-            mode,
-            user,
-        } => {
-            pty::handle_pty_stream(stream, cols, rows, shell, mode, user).await;
+        StreamOpenHeader::Pty { cols, rows, .. } => {
+            // Ignore any server-supplied `shell`, `mode`, or `user`: terminal policy is
+            // strictly controlled by the local root-owned policy file on this client.
+            pty::handle_pty_stream(stream, cols, rows, &pol.terminal).await;
         }
         StreamOpenHeader::Tunnel(req) => {
+            if !pol.features.tunnels {
+                warn!("rejected TCP tunnel: disabled by local agent policy");
+                let _ = write_json_frame(
+                    &mut stream,
+                    &StreamOpenAck::Error {
+                        message: "TCP tunnels are disabled by this client's local policy."
+                            .to_string(),
+                    },
+                    MAX_CONTROL_FRAME_BYTES,
+                )
+                .await;
+                return;
+            }
             tunnel::handle_tunnel_stream(stream, req).await;
         }
         StreamOpenHeader::FileTransfer => {
+            if !pol.features.file_manager {
+                warn!("rejected file transfer: disabled by local agent policy");
+                let _ = write_json_frame(
+                    &mut stream,
+                    &StreamOpenAck::Error {
+                        message: "File manager is disabled by this client's local policy."
+                            .to_string(),
+                    },
+                    MAX_CONTROL_FRAME_BYTES,
+                )
+                .await;
+                return;
+            }
             files::handle_file_stream(stream).await;
         }
     }
@@ -240,6 +275,7 @@ async fn run_session(
     ws_url: &str,
     node_token: &str,
     telemetry_interval_secs: u64,
+    policy_path: &Path,
     collector: &mut TelemetryCollector,
     log_buffer: &LogRingBuffer,
     handshake_ok: &Arc<AtomicBool>,
@@ -279,12 +315,14 @@ async fn run_session(
     let (mut ctrl_read, mut ctrl_write) = control_stream.split();
 
     let (hostname, os_info, arch) = host_metadata();
+    let initial_policy = policy::load_policy(policy_path);
     let hello = ControlMessage::AgentHello {
         hostname,
         os_info,
         arch,
         agent_version: env!("CARGO_PKG_VERSION").to_string(),
         local_ip: detect_local_ip(),
+        policy: Some(initial_policy.to_report()),
     };
     if let Err(e) = write_control_message(&mut ctrl_write, &hello).await {
         return SessionExit::Error(anyhow!("failed to send AgentHello: {e}"));
@@ -368,8 +406,10 @@ async fn run_session(
                         args,
                         env_vars,
                         timeout_secs,
+                        signature,
                     })) => {
                         let tx = ctrl_tx.clone();
+                        let pol = policy::load_policy(policy_path);
                         tokio::spawn(async move {
                             let result_msg = scripts::execute_script(
                                 run_id,
@@ -378,12 +418,26 @@ async fn run_session(
                                 args,
                                 env_vars,
                                 timeout_secs,
+                                signature,
+                                &pol.scripts,
                             )
                             .await;
                             let _ = tx.send(result_msg).await;
                         });
                     }
+                    Ok(Some(ControlMessage::RunCheck { run_id, check })) => {
+                        let tx = ctrl_tx.clone();
+                        tokio::spawn(async move {
+                            let result_msg = scripts::execute_builtin_check(run_id, check).await;
+                            let _ = tx.send(result_msg).await;
+                        });
+                    }
                     Ok(Some(ControlMessage::WakeOnLan { mac_address, broadcast_addr })) => {
+                        let pol = policy::load_policy(policy_path);
+                        if !pol.features.wol {
+                            warn!("rejected Wake-on-LAN: disabled by local agent policy");
+                            continue;
+                        }
                         tokio::spawn(async move {
                             if let Err(err) = wol::send_magic_packet(&mac_address, broadcast_addr.as_deref()).await {
                                 warn!(mac = %mac_address, "Wake-on-LAN failed: {err:#}");
@@ -391,18 +445,48 @@ async fn run_session(
                         });
                     }
                     Ok(Some(ControlMessage::AgentUpdate { download_url, sha256, target_version })) => {
+                        let pol = policy::load_policy(policy_path);
                         let tx = ctrl_tx.clone();
+                        if !pol.features.agent_update {
+                            warn!("rejected agent self-update: disabled by local agent policy");
+                            let _ = tx
+                                .send(ControlMessage::AgentUpdateStatus {
+                                    target_version,
+                                    success: false,
+                                    message: "Agent self-update is disabled by this client's local policy."
+                                        .to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let status = updater::perform_self_update(download_url, sha256, target_version).await;
                             let _ = tx.send(status).await;
                         });
                     }
                     Ok(Some(ControlMessage::FetchAgentLogs { request_id, limit })) => {
-                        let lines = log_buffer.snapshot(limit.unwrap_or(200));
+                        let pol = policy::load_policy(policy_path);
+                        let lines = if pol.features.agent_logs {
+                            log_buffer.snapshot(limit.unwrap_or(200))
+                        } else {
+                            vec!["[parallax] Agent logs are disabled by this client's local policy.".to_string()]
+                        };
                         let _ = ctrl_tx.send(ControlMessage::AgentLogs { request_id, lines }).await;
                     }
                     Ok(Some(ControlMessage::FetchProcessesAndServices { request_id, limit })) => {
+                        let pol = policy::load_policy(policy_path);
                         let tx = ctrl_tx.clone();
+                        if !pol.features.processes_and_services {
+                            let _ = tx
+                                .send(ControlMessage::ProcessesAndServices {
+                                    request_id,
+                                    processes: Vec::new(),
+                                    services: Vec::new(),
+                                    systemd_available: false,
+                                })
+                                .await;
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let resp = system::fetch_processes_and_services(
                                 request_id,
@@ -413,21 +497,57 @@ async fn run_session(
                         });
                     }
                     Ok(Some(ControlMessage::KillProcess { request_id, pid, force })) => {
+                        let pol = policy::load_policy(policy_path);
                         let tx = ctrl_tx.clone();
+                        if !pol.features.processes_and_services {
+                            let _ = tx
+                                .send(ControlMessage::ActionResult {
+                                    request_id,
+                                    success: false,
+                                    message: "Process management is disabled by this client's local policy."
+                                        .to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let resp = system::kill_process(request_id, pid, force).await;
                             let _ = tx.send(resp).await;
                         });
                     }
                     Ok(Some(ControlMessage::ServiceAction { request_id, unit, action })) => {
+                        let pol = policy::load_policy(policy_path);
                         let tx = ctrl_tx.clone();
+                        if !pol.features.processes_and_services {
+                            let _ = tx
+                                .send(ControlMessage::ActionResult {
+                                    request_id,
+                                    success: false,
+                                    message: "Service management is disabled by this client's local policy."
+                                        .to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let resp = system::handle_service_action(request_id, unit, action).await;
                             let _ = tx.send(resp).await;
                         });
                     }
                     Ok(Some(ControlMessage::PowerAction { request_id, action })) => {
+                        let pol = policy::load_policy(policy_path);
                         let tx = ctrl_tx.clone();
+                        if !pol.features.power {
+                            let _ = tx
+                                .send(ControlMessage::ActionResult {
+                                    request_id,
+                                    success: false,
+                                    message: "Power actions (reboot/shutdown) are disabled by this client's local policy."
+                                        .to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let resp = system::handle_power_action(request_id, action).await;
                             let _ = tx.send(resp).await;
@@ -449,7 +569,19 @@ async fn run_session(
                         });
                     }
                     Ok(Some(ControlMessage::RunOsUpdates { request_id })) => {
+                        let pol = policy::load_policy(policy_path);
                         let tx = ctrl_tx.clone();
+                        if !pol.features.os_updates {
+                            let _ = tx
+                                .send(ControlMessage::ActionResult {
+                                    request_id,
+                                    success: false,
+                                    message: "OS package updates are disabled by this client's local policy."
+                                        .to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let resp = system::run_os_updates(request_id).await;
                             let _ = tx.send(resp).await;
@@ -458,7 +590,18 @@ async fn run_session(
                         });
                     }
                     Ok(Some(ControlMessage::FetchContainers { request_id })) => {
+                        let pol = policy::load_policy(policy_path);
                         let tx = ctrl_tx.clone();
+                        if !pol.features.containers {
+                            let _ = tx
+                                .send(ControlMessage::ContainersList {
+                                    request_id,
+                                    runtime: None,
+                                    containers: Vec::new(),
+                                })
+                                .await;
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let resp = containers::fetch_containers(request_id).await;
                             let _ = tx.send(resp).await;
@@ -469,7 +612,19 @@ async fn run_session(
                         container_id,
                         action,
                     })) => {
+                        let pol = policy::load_policy(policy_path);
                         let tx = ctrl_tx.clone();
+                        if !pol.features.containers {
+                            let _ = tx
+                                .send(ControlMessage::ActionResult {
+                                    request_id,
+                                    success: false,
+                                    message: "Container actions are disabled by this client's local policy."
+                                        .to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let resp = containers::handle_container_action(
                                 request_id,
@@ -485,7 +640,19 @@ async fn run_session(
                         container_id,
                         tail,
                     })) => {
+                        let pol = policy::load_policy(policy_path);
                         let tx = ctrl_tx.clone();
+                        if !pol.features.containers {
+                            let _ = tx
+                                .send(ControlMessage::ActionResult {
+                                    request_id,
+                                    success: false,
+                                    message: "Container logs are disabled by this client's local policy."
+                                        .to_string(),
+                                })
+                                .await;
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let resp = containers::fetch_container_logs(
                                 request_id,
@@ -500,7 +667,18 @@ async fn run_session(
                         request_id,
                         subnet_cidr,
                     })) => {
+                        let pol = policy::load_policy(policy_path);
                         let tx = ctrl_tx.clone();
+                        if !pol.features.subnet_scan {
+                            let _ = tx
+                                .send(ControlMessage::SubnetScanResult {
+                                    request_id,
+                                    subnet: subnet_cidr.unwrap_or_default(),
+                                    hosts: Vec::new(),
+                                })
+                                .await;
+                            continue;
+                        }
                         tokio::spawn(async move {
                             let resp = discovery::scan_subnet(request_id, subnet_cidr).await;
                             let _ = tx.send(resp).await;
@@ -520,7 +698,8 @@ async fn run_session(
             inbound_stream = session.next_inbound() => {
                 match inbound_stream {
                     Some(stream) => {
-                        tokio::spawn(dispatch_inbound_stream(stream));
+                        let pol_path = policy_path.to_path_buf();
+                        tokio::spawn(dispatch_inbound_stream(stream, pol_path));
                     }
                     None => {
                         return SessionExit::Error(anyhow!("yamux session terminated"));
@@ -547,6 +726,12 @@ async fn main() -> anyhow::Result<()> {
     updater::spawn_rollback_watchdog(handshake_ok.clone());
 
     let args = Args::parse();
+    let policy_path = policy::resolve_policy_path(args.policy_file.as_deref());
+    if args.init_policy {
+        policy::write_default_policy_file(&policy_path)?;
+        println!("Wrote default policy file to {}", policy_path.display());
+        return Ok(());
+    }
     let state_path = resolve_state_file(args.state_file.as_deref());
     let saved_state = load_agent_state(&state_path);
 
@@ -617,6 +802,7 @@ async fn main() -> anyhow::Result<()> {
             &ws_url,
             &node_token,
             args.telemetry_interval,
+            &policy_path,
             &mut collector,
             &log_buffer,
             &handshake_ok,

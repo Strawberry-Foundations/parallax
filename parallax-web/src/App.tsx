@@ -173,8 +173,6 @@ export default function App() {
   const [tagDraft, setTagDraft] = useState('');
   const [notesDraft, setNotesDraft] = useState('');
   const [wolMac, setWolMac] = useState('');
-  const [termModeDraft, setTermModeDraft] = useState<'login' | 'user' | 'root'>('login');
-  const [termUserDraft, setTermUserDraft] = useState('');
   const [drawerSessions, setDrawerSessions] = useState<DrawerSession[]>([]);
   const [drawerActiveId, setDrawerActiveId] = useState<string | null>(null);
   const [drawerSecondaryId, setDrawerSecondaryId] = useState<string | null>(null);
@@ -393,9 +391,6 @@ export default function App() {
     setTagDraft(activeNode?.tags.join(', ') ?? '');
     setNotesDraft(activeNode?.notes ?? '');
     setWolMac(activeNode?.mac_address ?? '');
-    const m = activeNode?.terminal_mode;
-    setTermModeDraft(m === 'user' || m === 'root' ? m : 'login');
-    setTermUserDraft(activeNode?.terminal_user ?? '');
     setPowerMenuOpen(false);
   }, [activeNode?.id]);
 
@@ -2287,147 +2282,138 @@ export default function App() {
                         <Shield className="w-3.5 h-3.5" style={{ color: 'var(--md-primary)' }} />
                         {locale === 'de' ? 'Terminal-Sicherheit' : 'Terminal Security'}
                       </div>
-                      <span
-                        className="text-[10px] font-mono px-2 py-0.5 rounded-full font-semibold"
-                        style={
-                          termModeDraft === 'root'
-                            ? {
+                      {(() => {
+                        const pol = activeNode.agent_policy;
+                        if (!pol) {
+                          return (
+                            <span
+                              className="text-[10px] font-mono px-2 py-0.5 rounded-full font-semibold"
+                              style={{
+                                background: 'var(--md-surface-container-high)',
+                                color: 'var(--md-on-surface-muted)',
+                              }}
+                            >
+                              {locale === 'de' ? 'Agent < 0.1.6' : 'Agent < 0.1.6'}
+                            </span>
+                          );
+                        }
+                        if (pol.error) {
+                          return (
+                            <span
+                              className="text-[10px] font-mono px-2 py-0.5 rounded-full font-semibold"
+                              style={{
                                 background: 'var(--md-offline-container)',
                                 color: 'var(--md-offline)',
-                              }
-                            : {
-                                background: 'var(--md-online-container)',
-                                color: 'var(--md-online)',
-                              }
+                              }}
+                            >
+                              LOCKDOWN
+                            </span>
+                          );
                         }
-                      >
-                        {termModeDraft === 'login'
-                          ? 'login:'
-                          : termModeDraft === 'user'
-                            ? `user: ${termUserDraft || '?'}`
-                            : 'root'}
-                      </span>
-                    </div>
-
-                    <div className="grid grid-cols-3 gap-1.5">
-                      {(
-                        [
-                          {
-                            id: 'login',
-                            de: 'Login-Prompt',
-                            en: 'Login Prompt',
-                          },
-                          {
-                            id: 'user',
-                            de: 'Als Benutzer',
-                            en: 'Specific User',
-                          },
-                          {
-                            id: 'root',
-                            de: 'Direkt (Root)',
-                            en: 'Direct (Root)',
-                          },
-                        ] as const
-                      ).map((opt) => {
-                        const active = termModeDraft === opt.id;
-                        const canEditTerm =
-                          user.role === 'admin' ||
-                          Boolean(user.extra_permissions?.includes('nodes.manage'));
+                        const isRisky = pol.terminal_enabled && pol.terminal_mode === 'shell';
                         return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            disabled={!canEditTerm}
-                            onClick={() => setTermModeDraft(opt.id)}
-                            className="px-2 py-1.5 rounded-xl text-[11px] font-semibold cursor-pointer border transition-all disabled:opacity-60"
+                          <span
+                            className="text-[10px] font-mono px-2 py-0.5 rounded-full font-semibold"
                             style={
-                              active
-                                ? opt.id === 'root'
-                                  ? {
-                                      background: 'var(--md-offline-container)',
-                                      color: 'var(--md-offline)',
-                                      borderColor: 'var(--md-offline)',
-                                    }
-                                  : {
-                                      background: 'var(--md-primary-container)',
-                                      color: 'var(--md-on-primary-container)',
-                                      borderColor: 'var(--md-primary)',
-                                    }
+                              isRisky
+                                ? {
+                                    background: 'var(--md-offline-container)',
+                                    color: 'var(--md-offline)',
+                                  }
                                 : {
-                                    background: 'var(--md-surface-container)',
-                                    borderColor: 'var(--md-outline-variant)',
+                                    background: 'var(--md-online-container)',
+                                    color: 'var(--md-online)',
                                   }
                             }
                           >
-                            {locale === 'de' ? opt.de : opt.en}
-                          </button>
+                            {!pol.terminal_enabled
+                              ? 'terminal: off'
+                              : pol.terminal_mode === 'login'
+                                ? 'login:'
+                                : pol.terminal_mode === 'user'
+                                  ? `user: ${pol.terminal_user || '?'}`
+                                  : 'shell (direct)'}
+                          </span>
                         );
-                      })}
+                      })()}
                     </div>
+
+                    {activeNode.agent_policy ? (
+                      <div className="space-y-2 text-[11px]">
+                        {activeNode.agent_policy.error && (
+                          <div
+                            className="p-2 rounded-xl font-mono text-[11px]"
+                            style={{
+                              background: 'var(--md-offline-container)',
+                              color: 'var(--md-offline)',
+                            }}
+                          >
+                            {activeNode.agent_policy.error}
+                          </div>
+                        )}
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <div
+                            className="p-2 rounded-xl border"
+                            style={{
+                              background: 'var(--md-surface-container)',
+                              borderColor: 'var(--md-outline-variant)',
+                            }}
+                          >
+                            <div style={{ color: 'var(--md-on-surface-muted)' }}>Terminal</div>
+                            <div className="font-semibold font-mono">
+                              {!activeNode.agent_policy.terminal_enabled
+                                ? locale === 'de'
+                                  ? 'Deaktiviert'
+                                  : 'Disabled'
+                                : activeNode.agent_policy.terminal_mode === 'login'
+                                  ? 'Login-Prompt'
+                                  : activeNode.agent_policy.terminal_mode === 'user'
+                                    ? `User (${activeNode.agent_policy.terminal_user || '?'})`
+                                    : 'Direct Shell'}
+                            </div>
+                          </div>
+                          <div
+                            className="p-2 rounded-xl border"
+                            style={{
+                              background: 'var(--md-surface-container)',
+                              borderColor: 'var(--md-outline-variant)',
+                            }}
+                          >
+                            <div style={{ color: 'var(--md-on-surface-muted)' }}>
+                              {locale === 'de' ? 'Skripte' : 'Scripts'}
+                            </div>
+                            <div className="font-semibold font-mono">
+                              {!activeNode.agent_policy.scripts_enabled
+                                ? locale === 'de'
+                                  ? 'Deaktiviert'
+                                  : 'Disabled'
+                                : activeNode.agent_policy.scripts_allow_unsigned
+                                  ? locale === 'de'
+                                    ? 'Unsigniert erlaubt'
+                                    : 'Unsigned allowed'
+                                  : locale === 'de'
+                                    ? `Signiert (${activeNode.agent_policy.trusted_keys.length} Keys)`
+                                    : `Signed (${activeNode.agent_policy.trusted_keys.length} keys)`}
+                            </div>
+                          </div>
+                        </div>
+                        <div
+                          className="text-[10px] font-mono break-all"
+                          style={{ color: 'var(--md-on-surface-muted)' }}
+                        >
+                          {locale === 'de' ? 'Quelle' : 'Source'}: {activeNode.agent_policy.source}
+                        </div>
+                      </div>
+                    ) : null}
 
                     <p
                       className="text-[11px] leading-snug"
                       style={{ color: 'var(--md-on-surface-muted)' }}
                     >
-                      {termModeDraft === 'login'
-                        ? locale === 'de'
-                          ? 'Öffnet ein echtes OS-Login-Fenster (login: / Password:) im Terminal — kein direkter Root-Zugriff.'
-                          : 'Opens a real OS login prompt (login: / Password:) inside the terminal — no direct root shell.'
-                        : termModeDraft === 'user'
-                          ? locale === 'de'
-                            ? 'Öffnet das Terminal direkt als der angegebene lokale Benutzer (ohne Root-Rechte).'
-                            : 'Opens the terminal directly as the specified local non-root user.'
-                          : locale === 'de'
-                            ? 'Achtung: Öffnet direkt eine Shell als Agent-Prozess (meist root).'
-                            : 'Warning: Opens a direct shell as the agent process user (usually root).'}
+                      {locale === 'de'
+                        ? 'Nur lokal auf dem Client über /etc/parallax/policy.toml (root-only) konfigurierbar. Die Web UI zeigt diese Richtlinie schreibgeschützt an.'
+                        : 'Configured exclusively on the client in /etc/parallax/policy.toml (root-only). Read-only in the Web UI.'}
                     </p>
-
-                    {termModeDraft === 'user' && (
-                      <input
-                        value={termUserDraft}
-                        onChange={(e) => setTermUserDraft(e.target.value)}
-                        disabled={
-                          user.role !== 'admin' && !user.extra_permissions?.includes('nodes.manage')
-                        }
-                        placeholder={locale === 'de' ? 'Lokaler Benutzername (z. B. julian)' : 'Local username (e.g. ubuntu)'}
-                        className="m3-input w-full px-3 py-1.5 text-xs font-mono disabled:opacity-60"
-                      />
-                    )}
-
-                    {(user.role === 'admin' || user.extra_permissions?.includes('nodes.manage')) && (
-                      <button
-                        onClick={async () => {
-                          if (termModeDraft === 'user' && !termUserDraft.trim()) {
-                            return showToast(
-                              locale === 'de'
-                                ? 'Bitte einen lokalen Benutzernamen angeben.'
-                                : 'Please enter a local username.'
-                            );
-                          }
-                          try {
-                            await api.updateNode(activeNode.id, {
-                              terminal_mode: termModeDraft,
-                              terminal_user:
-                                termModeDraft === 'user' ? termUserDraft.trim() : null,
-                            });
-                            showToast(
-                              locale === 'de'
-                                ? 'Terminal-Sicherheitsmodus gespeichert.'
-                                : 'Terminal security mode saved.'
-                            );
-                            refreshNodesAndMeta();
-                          } catch (err) {
-                            showToast(
-                              err instanceof Error ? err.message : 'Speichern fehlgeschlagen'
-                            );
-                          }
-                        }}
-                        className="m3-btn-tonal px-3.5 py-1.5 text-xs inline-flex items-center gap-1.5"
-                      >
-                        <Save className="w-3.5 h-3.5" />
-                        {locale === 'de' ? 'Modus speichern' : 'Save Mode'}
-                      </button>
-                    )}
                   </div>
 
                   {/* Wake-on-LAN & MAC Address */}

@@ -659,6 +659,9 @@ async fn get_nodes(
                         if connected.host_details.is_some() {
                             node.host_details = connected.host_details.clone();
                         }
+                        if connected.agent_policy.is_some() {
+                            node.agent_policy = connected.agent_policy.clone();
+                        }
                         if connected.agent_version.is_some() {
                             node.agent_version = connected.agent_version.clone();
                         }
@@ -727,10 +730,6 @@ struct PatchNodeRequest {
     tunnel_presets: Option<Vec<TunnelPreset>>,
     #[serde(default, deserialize_with = "deserialize_double_option")]
     mac_address: Option<Option<String>>,
-    #[serde(default)]
-    terminal_mode: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_double_option")]
-    terminal_user: Option<Option<String>>,
 }
 
 async fn patch_node(
@@ -741,12 +740,11 @@ async fn patch_node(
     Json(req): Json<PatchNodeRequest>,
 ) -> Response {
     let effective_site = req.site_id.or(req.group_id);
-    // Tags, site assignment, and terminal security mode require Admin or `nodes.manage`;
+    // Tags and site assignment require Admin or `nodes.manage`;
     // notes, tunnel_presets, mac_address allow Operator.
-    let needs_manage = req.tags.is_some()
-        || effective_site.is_some()
-        || req.terminal_mode.is_some()
-        || req.terminal_user.is_some();
+    // Note: terminal security mode & client policy are strictly local on the agent
+    // (`/etc/parallax/policy.toml`) and cannot be modified via the server API.
+    let needs_manage = req.tags.is_some() || effective_site.is_some();
     if needs_manage {
         if let Err(resp) = user.require_permission("nodes.manage") {
             return resp;
@@ -767,40 +765,6 @@ async fn patch_node(
         return resp;
     }
 
-    let term_mode = match req.terminal_mode.as_deref().map(str::trim) {
-        Some("login") => Some("login"),
-        Some("user") => Some("user"),
-        Some("root") => Some("root"),
-        Some(other) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": format!("invalid terminal_mode '{other}' (expected login, user, or root)") })),
-            )
-                .into_response();
-        }
-        None => None,
-    };
-
-    let term_user_opt = req
-        .terminal_user
-        .as_ref()
-        .map(|inner| inner.as_deref().map(str::trim).filter(|s| !s.is_empty()));
-
-    if let Some(Some(u)) = term_user_opt {
-        if u.len() > 64
-            || u.starts_with('-')
-            || !u
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": "invalid terminal_user format" })),
-            )
-                .into_response();
-        }
-    }
-
     let mac_opt = req
         .mac_address
         .as_ref()
@@ -814,8 +778,6 @@ async fn patch_node(
         req.notes.as_deref(),
         req.tunnel_presets.as_deref(),
         mac_opt,
-        term_mode,
-        term_user_opt,
     )
     .await
     {
@@ -1013,6 +975,7 @@ async fn handle_agent_socket(
                 disconnect_tx,
                 latest_telemetry: None,
                 host_details: None,
+                agent_policy: None,
                 telemetry_history: VecDeque::new(),
             },
         ) {
@@ -1050,6 +1013,7 @@ async fn handle_agent_socket(
                                 arch,
                                 agent_version,
                                 local_ip,
+                                policy,
                             } => {
                                 hostname = h.clone();
                                 info!(
@@ -1068,6 +1032,11 @@ async fn handle_agent_socket(
                                 {
                                     warn!(node_id = %node_id, "failed to update node metadata: {err}");
                                 }
+                                if let Some(ref pol) = policy {
+                                    if let Err(err) = db::update_node_policy(&state.db, node_id, pol).await {
+                                        warn!(node_id = %node_id, "failed to persist agent policy: {err}");
+                                    }
+                                }
                                 if let Some(ref lan_ip) = local_ip {
                                     if !lan_ip.trim().is_empty() && is_loopback_ip(&peer_ip) {
                                         let _ = db::set_node_status(
@@ -1082,6 +1051,7 @@ async fn handle_agent_socket(
                                 if let Some(agent) = state.agents.write().await.get_mut(&node_id) {
                                     agent.hostname = hostname.clone();
                                     agent.agent_version = Some(agent_version.clone());
+                                    agent.agent_policy = policy.clone();
                                 }
                                 let welcome = ControlMessage::ServerWelcome {
                                     node_id,
@@ -1443,16 +1413,15 @@ async fn handle_terminal_ws(
         }
     };
 
-    let (terminal_mode, terminal_user) = db::get_node_terminal_config(&state.db, agent.node_id)
-        .await
-        .unwrap_or_else(|_| ("login".to_string(), None));
-
+    // Terminal security mode, user, and shell are enforced strictly by the agent's
+    // local policy file (`/etc/parallax/policy.toml`); the server does not override them.
+    let _ = shell;
     let header = StreamOpenHeader::Pty {
         cols,
         rows,
-        shell,
-        mode: Some(terminal_mode),
-        user: terminal_user,
+        shell: None,
+        mode: None,
+        user: None,
     };
     if let Err(err) = write_json_frame(&mut pty_stream, &header, MAX_CONTROL_FRAME_BYTES).await {
         let _ = ws
@@ -1854,6 +1823,8 @@ struct CreateScriptRequest {
     env_vars: Vec<parallax_core::ScriptEnvVar>,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    signature: Option<String>,
 }
 
 async fn get_scripts(user: AuthUser, State(state): State<AppState>) -> Response {
@@ -1886,6 +1857,7 @@ async fn post_script(
         &req.env_vars,
         req.timeout_secs.unwrap_or(60),
         false,
+        req.signature.as_deref(),
     )
     .await
     {
@@ -1926,6 +1898,7 @@ async fn patch_script(
         &req.default_args,
         &req.env_vars,
         req.timeout_secs.unwrap_or(60),
+        req.signature.as_deref(),
     )
     .await
     {
@@ -1974,6 +1947,8 @@ struct BulkScriptRunRequest {
     env_vars: Vec<parallax_core::ScriptEnvVar>,
     #[serde(default)]
     queue_offline: bool,
+    #[serde(default)]
+    signature: Option<String>,
 }
 
 async fn run_bulk_script(
@@ -2031,6 +2006,21 @@ async fn run_bulk_script(
         .clamp(5, 3600);
     let timeout_duration = Duration::from_secs(timeout_secs);
     let queue_offline = req.queue_offline;
+    let effective_signature = req
+        .signature
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            linked_script.as_ref().and_then(|s| {
+                if s.content == req.command {
+                    s.signature.clone()
+                } else {
+                    None
+                }
+            })
+        });
 
     for node_id in &req.node_ids {
         if let Err(resp) = ensure_node_access(&state, &user, *node_id).await {
@@ -2047,6 +2037,7 @@ async fn run_bulk_script(
         let shell = effective_shell.clone();
         let args = effective_args.clone();
         let env_vars = effective_env.clone();
+        let signature = effective_signature.clone();
 
         handles.push(tokio::spawn(async move {
             let run_id = Uuid::new_v4();
@@ -2122,6 +2113,7 @@ async fn run_bulk_script(
                     args,
                     env_vars,
                     timeout_secs: Some(timeout_secs),
+                    signature,
                 })
                 .await
                 .is_err()
@@ -3398,6 +3390,7 @@ async fn deploy_ssh_key(
             args: Vec::new(),
             env_vars: Vec::new(),
             queue_offline: false,
+            signature: None,
         }),
     )
     .await
@@ -5745,6 +5738,8 @@ struct CreateScheduledJobRequest {
     shell: String,
     #[serde(default)]
     timeout_secs: Option<u64>,
+    #[serde(default)]
+    signature: Option<String>,
 }
 
 async fn post_scheduled_job(

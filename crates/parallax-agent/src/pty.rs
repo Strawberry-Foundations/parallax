@@ -1,4 +1,7 @@
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
 use futures_util::{AsyncReadExt, AsyncWriteExt};
@@ -9,6 +12,8 @@ use parallax_core::{
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+
+use crate::policy::{TerminalMode, TerminalPolicy};
 
 fn default_shell() -> String {
     #[cfg(windows)]
@@ -28,7 +33,7 @@ fn default_shell() -> String {
 }
 
 /// Checks via `termios` on Unix whether local echo is disabled on the PTY
-/// (e.g. during `sudo`, `passwd`, `ssh`, or `mysql -p` password prompts).
+/// (e.g. during `login`, `sudo`, `passwd`, `ssh`, or `mysql -p` password prompts).
 #[cfg(unix)]
 fn is_pty_echo_off(fd: Option<std::os::unix::io::RawFd>) -> bool {
     let Some(raw_fd) = fd else {
@@ -71,18 +76,7 @@ fn is_valid_unix_username(name: &str) -> bool {
         && !name.starts_with('-')
 }
 
-fn build_pty_command(
-    shell_override: Option<String>,
-    mode: Option<String>,
-    target_user: Option<String>,
-) -> anyhow::Result<CommandBuilder> {
-    let mode_norm = mode
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("login")
-        .to_ascii_lowercase();
-
+fn build_pty_command(policy: &TerminalPolicy) -> anyhow::Result<CommandBuilder> {
     #[cfg(unix)]
     {
         let is_root = unsafe { libc::geteuid() == 0 };
@@ -90,23 +84,21 @@ fn build_pty_command(
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string()
         });
 
-        if mode_norm == "login" {
+        if policy.mode == TerminalMode::Login {
             if is_root {
                 let login_bin = if std::path::Path::new("/bin/login").exists() {
                     "/bin/login"
                 } else if std::path::Path::new("/usr/bin/login").exists() {
                     "/usr/bin/login"
                 } else {
-                    "login"
+                    anyhow::bail!(
+                        "terminal.mode = 'login' requires /bin/login or /usr/bin/login on this host"
+                    );
                 };
-                // Run /bin/login inside a thin sh wrapper so that if PAM/utmp rejects
-                // /bin/login (e.g. inside LXC/Docker containers), it gracefully falls back
-                // to an interactive `su -` username/password prompt instead of dropping the terminal.
-                let mut cmd = CommandBuilder::new("/bin/sh");
-                cmd.arg("-c");
-                cmd.arg(format!(
-                    r#"{login_bin}; RC=$?; if [ $RC -ne 0 ]; then printf "\r\nLogin: "; read -r U && [ -n "$U" ] && exec su - "$U"; fi"#
-                ));
+                // Spawn `/bin/login` DIRECTLY (never wrapped in `/bin/sh -c`).
+                // `portable-pty` calls `setsid()` + `TIOCSCTTY`, so `/bin/login` becomes
+                // the true session leader of the PTY and `vhangup()` + PAM work reliably.
+                let mut cmd = CommandBuilder::new(login_bin);
                 cmd.env("TERM", "xterm-256color");
                 cmd.env("PATH", &default_path);
                 info!(mode = "login", bin = login_bin, "spawning interactive OS login prompt");
@@ -114,7 +106,7 @@ fn build_pty_command(
             } else {
                 // Agent is already running as an unprivileged user (not root);
                 // `/bin/login` requires root, so start the unprivileged user's shell.
-                let shell = shell_override.unwrap_or_else(default_shell);
+                let shell = policy.shell.clone().unwrap_or_else(default_shell);
                 let mut cmd = CommandBuilder::new(&shell);
                 cmd.env("TERM", "xterm-256color");
                 cmd.env("PATH", &default_path);
@@ -127,14 +119,11 @@ fn build_pty_command(
             }
         }
 
-        if mode_norm == "user" {
-            let username = target_user
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("");
+        if policy.mode == TerminalMode::User {
+            let username = policy.user.as_deref().map(str::trim).unwrap_or("");
             if !is_valid_unix_username(username) {
                 anyhow::bail!(
-                    "terminal_mode is 'user' but no valid terminal_user is configured for this device"
+                    "terminal.mode is 'user' in local policy but no valid terminal.user is configured"
                 );
             }
             if is_root {
@@ -149,7 +138,7 @@ fn build_pty_command(
                     let mut c = CommandBuilder::new(bin);
                     c.arg("-l");
                     c.arg(username);
-                    if let Some(sh) = shell_override.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if let Some(sh) = policy.shell.as_deref().filter(|s| !s.trim().is_empty()) {
                         c.arg("-s");
                         c.arg(sh);
                     }
@@ -158,7 +147,7 @@ fn build_pty_command(
                     let mut c = CommandBuilder::new("su");
                     c.arg("-");
                     c.arg(username);
-                    if let Some(sh) = shell_override.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if let Some(sh) = policy.shell.as_deref().filter(|s| !s.trim().is_empty()) {
                         c.arg("-s");
                         c.arg(sh);
                     }
@@ -169,10 +158,9 @@ fn build_pty_command(
                 info!(mode = "user", user = %username, "spawning login shell as non-root user");
                 return Ok(cmd);
             } else {
-                // Non-root agent: if target matches current user, spawn shell directly, else `su - <user>`
                 let current_user = std::env::var("USER").unwrap_or_default();
                 if current_user == username {
-                    let shell = shell_override.unwrap_or_else(default_shell);
+                    let shell = policy.shell.clone().unwrap_or_else(default_shell);
                     let mut cmd = CommandBuilder::new(&shell);
                     cmd.env("TERM", "xterm-256color");
                     cmd.env("PATH", &default_path);
@@ -189,22 +177,44 @@ fn build_pty_command(
         }
     }
 
-    // Mode "root" (direct shell) or Windows fallback
-    let shell = shell_override.unwrap_or_else(default_shell);
+    // Mode "shell" (direct shell) or Windows fallback
+    let shell = policy.shell.clone().unwrap_or_else(default_shell);
     let mut cmd = CommandBuilder::new(&shell);
     cmd.env("TERM", "xterm-256color");
-    info!(mode = %mode_norm, shell = %shell, "spawning direct PTY shell");
+    info!(mode = %policy.mode.as_str(), shell = %shell, "spawning direct PTY shell");
     Ok(cmd)
+}
+
+#[cfg(unix)]
+fn is_transient_pty_eio(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EIO)
+}
+
+#[cfg(not(unix))]
+fn is_transient_pty_eio(_err: &std::io::Error) -> bool {
+    false
 }
 
 pub async fn handle_pty_stream(
     mut stream: yamux::Stream,
     cols: u16,
     rows: u16,
-    shell_override: Option<String>,
-    mode: Option<String>,
-    target_user: Option<String>,
+    policy: &TerminalPolicy,
 ) {
+    if !policy.enabled {
+        warn!("rejected PTY session: disabled by local agent policy");
+        let _ = write_json_frame(
+            &mut stream,
+            &StreamOpenAck::Error {
+                message: "Remote terminal is disabled by this client's local policy (/etc/parallax/policy.toml)."
+                    .to_string(),
+            },
+            MAX_CONTROL_FRAME_BYTES,
+        )
+        .await;
+        return;
+    }
+
     let cols = cols.max(20);
     let rows = rows.max(5);
 
@@ -219,7 +229,7 @@ pub async fn handle_pty_stream(
             })
             .context("failed to open native PTY")?;
 
-        let cmd = build_pty_command(shell_override, mode, target_user)?;
+        let cmd = build_pty_command(policy)?;
         let child = pair
             .slave
             .spawn_command(cmd)
@@ -272,19 +282,46 @@ pub async fn handle_pty_stream(
         return;
     }
 
-    info!(cols, rows, pid = ?child_pid, "PTY session started");
+    info!(
+        mode = %policy.mode.as_str(),
+        cols,
+        rows,
+        pid = ?child_pid,
+        "PTY session started"
+    );
+
+    let mut child_killer = child.clone_killer();
+    let child_exited = Arc::new(AtomicBool::new(false));
+    let child_exited_wait = child_exited.clone();
+    let wait_task = tokio::task::spawn_blocking(move || {
+        let _ = child.wait();
+        child_exited_wait.store(true, Ordering::Release);
+    });
 
     let (mut yamux_read, mut yamux_write) = stream.split();
     let (out_tx, mut out_rx) = mpsc::channel::<PtyOutputFrame>(64);
     let (in_tx, mut in_rx) = mpsc::channel::<PtyFrame>(64);
 
-    // Blocking task 1: read PTY stdout -> tag sensitive chunks when ECHO is off -> out_tx
+    // Blocking task 1: read PTY stdout -> tag sensitive chunks when ECHO is off -> out_tx.
+    // On Linux, `/bin/login` calls `vhangup()` on startup before reopening the slave PTY;
+    // during that brief window `read()` on the master fd can return EIO even though the
+    // child process is still alive. Retry briefly while `child_exited` is false.
+    let child_exited_reader = child_exited.clone();
     let reader_task = tokio::task::spawn_blocking(move || {
         let mut buf = [0u8; 4096];
+        let mut consecutive_eio: u32 = 0;
         loop {
             match pty_reader.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    if !child_exited_reader.load(Ordering::Acquire) && consecutive_eio < 40 {
+                        consecutive_eio += 1;
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    break;
+                }
                 Ok(n) => {
+                    consecutive_eio = 0;
                     let data = buf[..n].to_vec();
                     let frame = if is_pty_echo_off(master_fd) {
                         PtyOutputFrame::SensitiveOutput(data)
@@ -294,6 +331,14 @@ pub async fn handle_pty_stream(
                     if out_tx.blocking_send(frame).is_err() {
                         break;
                     }
+                }
+                Err(err) if is_transient_pty_eio(&err) => {
+                    if !child_exited_reader.load(Ordering::Acquire) && consecutive_eio < 40 {
+                        consecutive_eio += 1;
+                        std::thread::sleep(Duration::from_millis(25));
+                        continue;
+                    }
+                    break;
                 }
                 Err(_) => break,
             }
@@ -355,8 +400,8 @@ pub async fn handle_pty_stream(
     // Cleanly reap child process group to prevent zombies or orphaned subshells.
     drop(in_tx);
     terminate_process_group(child_pid);
-    let _ = child.kill();
-    let _ = child.wait();
+    let _ = child_killer.kill();
+    let _ = wait_task.await;
     let _ = reader_task.await;
     let _ = writer_task.await;
     debug!(pid = ?child_pid, "PTY session and child process group cleaned up");

@@ -109,6 +109,21 @@ pub async fn execute_scheduled_job(state: &AppState, job: &ScheduledJobRecord) -
                 &job.command,
             )
             .await;
+            let linked_sig = if let Some(sid) = job.script_id {
+                db::get_script(&state.db, sid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|s| {
+                        if s.content == job.command {
+                            s.signature
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
             if agent
                 .control_tx
                 .send(ControlMessage::RunScript {
@@ -118,6 +133,7 @@ pub async fn execute_scheduled_job(state: &AppState, job: &ScheduledJobRecord) -
                     args: effective_args.clone(),
                     env_vars: effective_env.clone(),
                     timeout_secs: Some(effective_timeout),
+                    signature: linked_sig,
                 })
                 .await
                 .is_ok()
@@ -186,6 +202,21 @@ pub async fn drain_pending_tasks_for_node(state: &AppState, node_id: Uuid) -> us
             &task.command,
         )
         .await;
+        let linked_sig = if let Some(sid) = task.script_id {
+            db::get_script(&state.db, sid)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|s| {
+                    if s.content == task.command {
+                        s.signature
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         if agent
             .control_tx
             .send(ControlMessage::RunScript {
@@ -195,6 +226,7 @@ pub async fn drain_pending_tasks_for_node(state: &AppState, node_id: Uuid) -> us
                 args: task.args,
                 env_vars: task.env_vars,
                 timeout_secs: Some(task.timeout_secs),
+                signature: linked_sig,
             })
             .await
             .is_ok()

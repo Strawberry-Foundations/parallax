@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use parallax_core::{ControlMessage, NodeSummary};
+use parallax_core::{BuiltinCheck, ControlMessage, NodeSummary};
 use tokio::sync::oneshot;
 use tracing::{debug, info};
 use uuid::Uuid;
@@ -31,6 +31,7 @@ async fn run_ephemeral_script(
     command: String,
     shell: Option<String>,
     timeout_secs: u64,
+    signature: Option<String>,
 ) -> Option<(i32, String, String)> {
     let agent = state.agents.read().await.get(&node_id).cloned()?;
     let run_id = Uuid::new_v4();
@@ -46,7 +47,38 @@ async fn run_ephemeral_script(
             args: Vec::new(),
             env_vars: Vec::new(),
             timeout_secs: Some(timeout_secs),
+            signature,
         })
+        .await
+        .is_err()
+    {
+        state.pending_scripts.write().await.remove(&run_id);
+        return None;
+    }
+
+    match tokio::time::timeout(Duration::from_secs(timeout_secs + 5), rx).await {
+        Ok(Ok(res)) => Some((res.exit_code, res.stdout, res.stderr)),
+        _ => {
+            state.pending_scripts.write().await.remove(&run_id);
+            None
+        }
+    }
+}
+
+async fn run_builtin_check(
+    state: &AppState,
+    node_id: Uuid,
+    check: BuiltinCheck,
+    timeout_secs: u64,
+) -> Option<(i32, String, String)> {
+    let agent = state.agents.read().await.get(&node_id).cloned()?;
+    let run_id = Uuid::new_v4();
+    let (tx, rx) = oneshot::channel();
+    state.pending_scripts.write().await.insert(run_id, tx);
+
+    if agent
+        .control_tx
+        .send(ControlMessage::RunCheck { run_id, check })
         .await
         .is_err()
     {
@@ -113,13 +145,31 @@ pub async fn evaluate_check_for_node(
         }
         "service" => {
             let unit = chk.target.trim();
-            let safe_unit = unit.replace('\'', "");
-            let cmd = format!(
-                "if command -v systemctl >/dev/null 2>&1; then systemctl is-active '{safe_unit}'; else echo 'systemd unavailable'; exit 2; fi"
-            );
-            if let Some((code, stdout, stderr)) =
-                run_ephemeral_script(state, node.id, cmd, Some("bash".to_string()), 15).await
-            {
+            let supports_builtin = state
+                .agents
+                .read()
+                .await
+                .get(&node.id)
+                .map(|a| a.agent_policy.is_some())
+                .unwrap_or(false);
+            let probe = if supports_builtin {
+                run_builtin_check(
+                    state,
+                    node.id,
+                    BuiltinCheck::ServiceActive {
+                        unit: unit.to_string(),
+                    },
+                    15,
+                )
+                .await
+            } else {
+                let safe_unit = unit.replace('\'', "");
+                let cmd = format!(
+                    "if command -v systemctl >/dev/null 2>&1; then systemctl is-active '{safe_unit}'; else echo 'systemd unavailable'; exit 2; fi"
+                );
+                run_ephemeral_script(state, node.id, cmd, Some("bash".to_string()), 15, None).await
+            };
+            if let Some((code, stdout, stderr)) = probe {
                 let out = format!("{stdout}{stderr}").trim().to_string();
                 if code == 0 {
                     let _ = db::upsert_check_result(
@@ -133,12 +183,19 @@ pub async fn evaluate_check_for_node(
                     .await;
                 } else if chk.auto_restart {
                     info!(node = %node.hostname, unit, "service check failed; attempting auto-restart");
+                    let safe_unit = unit.replace('\'', "");
                     let restart_cmd = format!(
                         "systemctl restart '{safe_unit}' && systemctl is-active '{safe_unit}'"
                     );
-                    if let Some((rc, r_out, r_err)) =
-                        run_ephemeral_script(state, node.id, restart_cmd, Some("bash".to_string()), 30)
-                            .await
+                    if let Some((rc, r_out, r_err)) = run_ephemeral_script(
+                        state,
+                        node.id,
+                        restart_cmd,
+                        Some("bash".to_string()),
+                        30,
+                        None,
+                    )
+                    .await
                     {
                         let combined = format!("{r_out}{r_err}").trim().to_string();
                         if rc == 0 {
@@ -178,15 +235,39 @@ pub async fn evaluate_check_for_node(
         }
         "port" => {
             let target = chk.target.trim();
-            let (host, port) = target.rsplit_once(':').unwrap_or(("127.0.0.1", target));
+            let (host, port_str) = target.rsplit_once(':').unwrap_or(("127.0.0.1", target));
             let safe_host = host.replace('\'', "");
-            let safe_port = port.replace('\'', "");
-            let cmd = format!(
-                "timeout 4 bash -c 'cat < /dev/null > /dev/tcp/{safe_host}/{safe_port}' 2>&1 && echo 'OPEN {safe_host}:{safe_port}'"
-            );
-            if let Some((code, stdout, stderr)) =
-                run_ephemeral_script(state, node.id, cmd, Some("bash".to_string()), 10).await
-            {
+            let safe_port = port_str.replace('\'', "");
+            let supports_builtin = state
+                .agents
+                .read()
+                .await
+                .get(&node.id)
+                .map(|a| a.agent_policy.is_some())
+                .unwrap_or(false);
+            let probe = if supports_builtin {
+                if let Ok(port_num) = port_str.trim().parse::<u16>() {
+                    run_builtin_check(
+                        state,
+                        node.id,
+                        BuiltinCheck::TcpConnect {
+                            host: host.trim().to_string(),
+                            port: port_num,
+                            timeout_ms: Some(4000),
+                        },
+                        10,
+                    )
+                    .await
+                } else {
+                    Some((1, String::new(), format!("invalid port '{port_str}'")))
+                }
+            } else {
+                let cmd = format!(
+                    "timeout 4 bash -c 'cat < /dev/null > /dev/tcp/{safe_host}/{safe_port}' 2>&1 && echo 'OPEN {safe_host}:{safe_port}'"
+                );
+                run_ephemeral_script(state, node.id, cmd, Some("bash".to_string()), 10, None).await
+            };
+            if let Some((code, stdout, stderr)) = probe {
                 let out = format!("{stdout}{stderr}").trim().to_string();
                 let (status, msg) = if code == 0 {
                     ("pass", format!("{safe_host}:{safe_port} reachable"))
@@ -197,18 +278,18 @@ pub async fn evaluate_check_for_node(
             }
         }
         "script" => {
-            let (cmd, shell, timeout) = if let Some(sid) = chk.script_id {
+            let (cmd, shell, timeout, sig) = if let Some(sid) = chk.script_id {
                 if let Ok(Some(s)) = db::get_script(&state.db, sid).await {
-                    (s.content, Some(s.shell), s.timeout_secs)
+                    (s.content, Some(s.shell), s.timeout_secs, s.signature)
                 } else {
-                    (chk.target.clone(), Some("bash".to_string()), 60)
+                    (chk.target.clone(), Some("bash".to_string()), 60, None)
                 }
             } else {
-                (chk.target.clone(), Some("bash".to_string()), 60)
+                (chk.target.clone(), Some("bash".to_string()), 60, None)
             };
 
             if let Some((code, stdout, stderr)) =
-                run_ephemeral_script(state, node.id, cmd, shell, timeout).await
+                run_ephemeral_script(state, node.id, cmd, shell, timeout, sig).await
             {
                 let out = format!("{stdout}\n{stderr}").trim().to_string();
                 let (status, msg) = match code {

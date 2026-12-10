@@ -19,11 +19,14 @@ pub enum StreamOpenHeader {
     Pty {
         cols: u16,
         rows: u16,
+        /// Deprecated: ignored by agents >= 0.1.6. The shell is defined exclusively by
+        /// the agent-local policy file (`/etc/parallax/policy.toml`).
+        #[serde(default)]
         shell: Option<String>,
-        /// Terminal security mode: `"login"` (OS login prompt), `"user"` (specific user), or `"root"` (direct shell).
+        /// Deprecated: ignored by agents >= 0.1.6 (terminal mode is agent-local policy).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<String>,
-        /// Target local username when `mode == Some("user")`.
+        /// Deprecated: ignored by agents >= 0.1.6 (terminal user is agent-local policy).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         user: Option<String>,
     },
@@ -51,6 +54,10 @@ pub enum ControlMessage {
         agent_version: String,
         #[serde(default)]
         local_ip: Option<String>,
+        /// Effective agent-local security policy (read-only for the server).
+        /// `None` for agents older than 0.1.6.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy: Option<AgentPolicyReport>,
     },
     /// Server acknowledgement of `AgentHello`.
     ServerWelcome {
@@ -81,6 +88,18 @@ pub enum ControlMessage {
         env_vars: Vec<ScriptEnvVar>,
         #[serde(default)]
         timeout_secs: Option<u64>,
+        /// Base64 Ed25519 signature over [`script_signing_message`], created offline
+        /// with `parallax-cli sign`. Agents only accept scripts whose signature
+        /// matches one of their locally trusted public keys.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    /// Run a typed, built-in monitoring probe (no arbitrary shell code). The agent
+    /// answers with a `ScriptResult` carrying the same `run_id`.
+    /// Only sent to agents that report a `policy` in `AgentHello` (>= 0.1.6).
+    RunCheck {
+        run_id: Uuid,
+        check: BuiltinCheck,
     },
     /// Output/result of a script execution.
     ScriptResult {
@@ -196,6 +215,80 @@ pub enum ControlMessage {
         subnet: String,
         hosts: Vec<DiscoveredHost>,
     },
+}
+
+/// Typed monitoring probes executed natively by the agent.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BuiltinCheck {
+    /// `systemctl is-active <unit>`; exit code 0 = active.
+    ServiceActive { unit: String },
+    /// TCP connect probe from the agent; exit code 0 = reachable.
+    TcpConnect {
+        host: String,
+        port: u16,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+    },
+}
+
+/// Effective security policy of an agent, loaded from a root-owned file on the
+/// client itself. The server can only *display* it; it can never change it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentPolicyReport {
+    /// Path of the loaded policy file, or `"built-in defaults"`.
+    pub source: String,
+    /// Set when the policy file was invalid / insecure and the agent fell back to lockdown.
+    #[serde(default)]
+    pub error: Option<String>,
+    pub terminal_enabled: bool,
+    /// `login`, `user`, or `shell`.
+    pub terminal_mode: String,
+    #[serde(default)]
+    pub terminal_user: Option<String>,
+    pub scripts_enabled: bool,
+    pub scripts_allow_unsigned: bool,
+    /// Locally trusted Ed25519 public keys (base64) used to verify script signatures.
+    #[serde(default)]
+    pub trusted_keys: Vec<String>,
+    /// Feature switches, e.g. `file_manager`, `tunnels`, `power`, ...
+    #[serde(default)]
+    pub features: std::collections::BTreeMap<String, bool>,
+}
+
+impl AgentPolicyReport {
+    pub fn feature(&self, name: &str) -> bool {
+        self.features.get(name).copied().unwrap_or(false)
+    }
+}
+
+/// Canonical script interpreter name used for signing and execution.
+pub fn canonical_script_shell(shell: Option<&str>) -> &'static str {
+    match shell.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("python") | Some("python3") | Some("py") => "python",
+        Some("powershell") | Some("pwsh") => "powershell",
+        Some("sh") => "sh",
+        Some("bash") => "bash",
+        _ => {
+            if cfg!(windows) {
+                "powershell"
+            } else {
+                "bash"
+            }
+        }
+    }
+}
+
+/// Exact byte message covered by a script signature:
+/// `"parallax-script-v1\0" || canonical_shell || "\0" || command`.
+pub fn script_signing_message(shell: Option<&str>, command: &str) -> Vec<u8> {
+    let shell = canonical_script_shell(shell);
+    let mut msg = Vec::with_capacity(command.len() + 32);
+    msg.extend_from_slice(b"parallax-script-v1\0");
+    msg.extend_from_slice(shell.as_bytes());
+    msg.push(0);
+    msg.extend_from_slice(command.as_bytes());
+    msg
 }
 
 /// Partition / filesystem usage breakdown.
@@ -431,10 +524,9 @@ pub struct NodeSummary {
     pub mac_address: Option<String>,
     #[serde(default)]
     pub host_details: Option<HostDetails>,
+    /// Effective agent-local security policy as last reported by the agent (read-only).
     #[serde(default)]
-    pub terminal_mode: String,
-    #[serde(default)]
-    pub terminal_user: Option<String>,
+    pub agent_policy: Option<AgentPolicyReport>,
     /// Aggregated worst status of enabled monitoring checks (`"pass"`, `"warn"`, `"fail"`).
     #[serde(default)]
     pub check_status: Option<String>,
@@ -498,6 +590,9 @@ pub struct ScriptRecord {
     pub timeout_secs: u64,
     #[serde(default)]
     pub is_builtin: bool,
+    /// Offline Ed25519 signature (base64) of `content` + `shell`, see `parallax-cli sign`.
+    #[serde(default)]
+    pub signature: Option<String>,
     pub created_at: String,
 }
 

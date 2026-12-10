@@ -84,6 +84,7 @@ export function ScriptsView({
   const [edContent, setEdContent] = useState('');
   const [edArgs, setEdArgs] = useState('');
   const [edTimeout, setEdTimeout] = useState(60);
+  const [edSignature, setEdSignature] = useState('');
   const [edEnvVars, setEdEnvVars] = useState<ScriptEnvVar[]>([]);
 
   // Bulk Run Modal state
@@ -191,6 +192,7 @@ export function ScriptsView({
     setEdContent('#!/usr/bin/env bash\nset -euo pipefail\n');
     setEdArgs('');
     setEdTimeout(60);
+    setEdSignature('');
     setEdEnvVars([]);
     setEditorOpen(true);
   }
@@ -204,6 +206,7 @@ export function ScriptsView({
     setEdContent(s.content);
     setEdArgs((s.default_args ?? []).join(' '));
     setEdTimeout(s.timeout_secs || 60);
+    setEdSignature(s.signature ?? '');
     setEdEnvVars(s.env_vars ?? []);
     setEditorOpen(true);
   }
@@ -245,6 +248,7 @@ export function ScriptsView({
           default_args: argsList,
           env_vars: cleanEnv,
           timeout_secs: edTimeout,
+          signature: edSignature.trim() || null,
         });
         onToast(isDe ? 'Skript aktualisiert.' : 'Script updated.');
       } else {
@@ -254,6 +258,7 @@ export function ScriptsView({
           default_args: argsList,
           env_vars: cleanEnv,
           timeout_secs: edTimeout,
+          signature: edSignature.trim() || null,
         });
         onToast(isDe ? 'Skript in Bibliothek gespeichert.' : 'Script saved to library.');
       }
@@ -563,6 +568,28 @@ export function ScriptsView({
                     className="m3-input flex-1 px-3 py-2 text-xs font-mono"
                   />
                 </div>
+              </div>
+
+              {/* Offline Ed25519 Signature */}
+              <div className="space-y-1">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold">
+                    {isDe ? 'Ed25519-Signatur (Offline)' : 'Ed25519 Signature (Offline)'}
+                  </span>
+                  <span className="text-[10px] font-mono opacity-70">
+                    parallax-cli sign --key parallax-signing.key --shell {edShell} --file script.sh
+                  </span>
+                </div>
+                <input
+                  value={edSignature}
+                  onChange={(e) => setEdSignature(e.target.value)}
+                  placeholder={
+                    isDe
+                      ? 'Base64 Ed25519-Signatur einfügen (erforderlich auf abgesicherten Clients)'
+                      : 'Paste base64 Ed25519 signature (required by hardened clients)'
+                  }
+                  className="m3-input w-full px-3.5 py-2 text-xs font-mono"
+                />
               </div>
 
               {/* Env Vars & Secrets */}

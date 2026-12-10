@@ -215,6 +215,21 @@ pub fn spawn_alert_evaluator(state: AppState) {
                                     &cmd,
                                 )
                                 .await;
+                                let linked_sig = if let Some(sid) = rule.remediation_script_id {
+                                    db::get_script(&state.db, sid)
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .and_then(|s| {
+                                            if s.content == cmd {
+                                                s.signature
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                } else {
+                                    None
+                                };
                                 if agent
                                     .control_tx
                                     .send(ControlMessage::RunScript {
@@ -224,6 +239,7 @@ pub fn spawn_alert_evaluator(state: AppState) {
                                         args: Vec::new(),
                                         env_vars: Vec::new(),
                                         timeout_secs: Some(120),
+                                        signature: linked_sig,
                                     })
                                     .await
                                     .is_ok()

@@ -116,8 +116,6 @@ export const api = {
       notes?: string;
       tunnel_presets?: TunnelPreset[];
       mac_address?: string | null;
-      terminal_mode?: 'login' | 'user' | 'root' | string;
-      terminal_user?: string | null;
     }
   ) =>
     request<{ status: string }>(`/api/v1/nodes/${nodeId}`, {
@@ -369,6 +367,7 @@ export const api = {
       default_args?: string[];
       env_vars?: ScriptEnvVar[];
       timeout_secs?: number;
+      signature?: string | null;
     }
   ) =>
     request<ScriptRecord>('/api/v1/scripts', {
@@ -382,6 +381,7 @@ export const api = {
         default_args: extra?.default_args ?? [],
         env_vars: extra?.env_vars ?? [],
         timeout_secs: extra?.timeout_secs ?? 60,
+        signature: extra?.signature ?? null,
       }),
     }),
   updateScript: (
@@ -395,6 +395,7 @@ export const api = {
       default_args: string[];
       env_vars: ScriptEnvVar[];
       timeout_secs: number;
+      signature?: string | null;
     }
   ) =>
     request<{ status: string }>(`/api/v1/scripts/${scriptId}`, {
@@ -414,6 +415,7 @@ export const api = {
       env_vars?: ScriptEnvVar[];
       timeout_secs?: number;
       queue_offline?: boolean;
+      signature?: string | null;
     }
   ) =>
     request<ScriptRunRecord[]>('/api/v1/scripts/run', {
@@ -427,6 +429,7 @@ export const api = {
         env_vars: options?.env_vars ?? [],
         timeout_secs: options?.timeout_secs ?? null,
         queue_offline: options?.queue_offline ?? false,
+        signature: options?.signature ?? null,
       }),
     }),
 

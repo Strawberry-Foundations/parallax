@@ -1,6 +1,7 @@
 pub mod error;
 pub mod framing;
 pub mod protocol;
+pub mod signing;
 pub mod ws_adapter;
 pub mod yamux_driver;
 
@@ -11,7 +12,7 @@ pub use framing::{
     PtyOutputFrame, MAX_CONTROL_FRAME_BYTES, MAX_FILE_FRAME_BYTES,
 };
 pub use protocol::{
-    ContainerInfo, ControlMessage, DiscoveredHost, DiskPartitionInfo, EnrollRequest,
+    canonical_script_shell, script_signing_message, AgentPolicyReport, BuiltinCheck, ContainerInfo, ControlMessage, DiscoveredHost, DiskPartitionInfo, EnrollRequest,
     EnrollResponse, FileEntry, FileRequest, FileResponse, HostDetails, NetInterfaceInfo,
     NodeSummary, ProcessInfo, PtyResize, ScriptEnvVar, ScriptRecord, ScriptRunRecord, SiteSummary,
     StreamKind,

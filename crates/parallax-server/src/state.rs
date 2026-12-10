@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use parallax_core::{
-    ContainerInfo, ControlMessage, DiscoveredHost, HostDetails, ProcessInfo, SystemdUnitInfo,
-    TelemetryPayload, YamuxHandle,
+    AgentPolicyReport, ContainerInfo, ControlMessage, DiscoveredHost, HostDetails, ProcessInfo,
+    SystemdUnitInfo, TelemetryPayload, YamuxHandle,
 };
 use serde::Serialize;
 use sqlx::SqlitePool;
@@ -90,6 +90,7 @@ pub struct ConnectedAgent {
     pub disconnect_tx: watch::Sender<bool>,
     pub latest_telemetry: Option<TelemetryPayload>,
     pub host_details: Option<HostDetails>,
+    pub agent_policy: Option<AgentPolicyReport>,
     pub telemetry_history: VecDeque<TelemetryPayload>,
 }
 
